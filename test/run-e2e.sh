@@ -48,6 +48,9 @@ TOKEN=$(curl -sf -H 'content-type: application/json' -X POST http://localhost:39
 rm -rf /tmp/h2odata && mkdir -p /tmp/h2odata
 echo "{\"token\":\"$TOKEN\"}" > /tmp/h2odata/state.json
 
+echo "== title dates"
+node --test test/title-date.test.mjs
+
 echo "== two-way test"
 HEVY_API_URL=http://localhost:4999 node test/two-way.test.mjs
 

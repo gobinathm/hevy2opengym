@@ -60,6 +60,8 @@ export function start(port) {
       if (body.editRoutine) { const r = routines.find(x => x.id === body.editRoutine); Object.assign(r, body.set || {}); r.updated_at = now() }
       if (body.del) { workouts = workouts.filter(x => x.id !== body.del); deletedEvents.push({ type: 'deleted', id: body.del, deleted_at: now() }) }
       if (body.add) workouts.push({ ...body.add, updated_at: now() })
+      if (body.addRoutine) routines.push({ folder_id: null, ...body.addRoutine, updated_at: now() })
+      if (body.delRoutine) routines = routines.filter(x => x.id !== body.delRoutine)
       if (body.dump) return send(200, { workouts, routines, tpl, log })
       return send(200, {})
     }

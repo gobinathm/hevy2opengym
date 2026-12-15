@@ -262,6 +262,71 @@ async function ogRoutineToHevy(r, S, resolver, { forPut } = {}) {
   return { routine: { title: (r.name || 'Routine').slice(0, 100), ...(forPut ? {} : { folder_id: null }), notes: '', exercises } }
 }
 
+// ------------------------------------------------------- dated routines --
+// A Hevy routine whose title holds a date is put on that day in openGym's plan (S.dayPlan, one
+// routine per date). Accepted, anywhere in the title, case-insensitive:
+//   Dec 16 · December 16 · Tue Dec 16 · Dec 16th · Dec 16, 2027   (month day)
+//   16 Dec · 16 December · 16 Dec 2027                            (day month)
+//   2026-12-16                                                    (ISO)
+// Without a year, the date nearest to today is taken (Dec 30 in early January is last year).
+const MONTHS = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec']
+const MON = '(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)'
+const DATE_RES = [
+  [new RegExp(`\\b(\\d{4})-(\\d{2})-(\\d{2})\\b`), m => [+m[1], +m[2], +m[3]]],
+  [new RegExp(`\\b${MON}\\.?\\s+(\\d{1,2})(?:st|nd|rd|th)?\\b(?:,?\\s+(\\d{4})\\b)?`, 'i'), m => [m[3] ? +m[3] : null, MONTHS.indexOf(m[1].slice(0, 3).toLowerCase()) + 1, +m[2]]],
+  [new RegExp(`\\b(\\d{1,2})(?:st|nd|rd|th)?\\s+${MON}\\b\\.?(?:,?\\s+(\\d{4})\\b)?`, 'i'), m => [m[3] ? +m[3] : null, MONTHS.indexOf(m[2].slice(0, 3).toLowerCase()) + 1, +m[1]]],
+]
+const isoOf = (y, mo, d) => {
+  const dt = new Date(Date.UTC(y, mo - 1, d))
+  return dt.getUTCFullYear() === y && dt.getUTCMonth() === mo - 1 && dt.getUTCDate() === d ? dt.toISOString().slice(0, 10) : null
+}
+export const localToday = () => new Date().toLocaleDateString('en-CA')   // YYYY-MM-DD in TZ
+
+export function titleDate(title, today = localToday()) {
+  for (const [re, pick] of DATE_RES) {
+    const m = re.exec(String(title || ''))
+    if (!m) continue
+    const [y, mo, d] = pick(m)
+    if (y != null) return isoOf(y, mo, d)
+    const ty = +today.slice(0, 4), t = Date.parse(today)
+    const near = [ty - 1, ty, ty + 1].map(yy => isoOf(yy, mo, d)).filter(Boolean)
+      .sort((a, b) => Math.abs(Date.parse(a) - t) - Math.abs(Date.parse(b) - t))
+    return near[0] || null
+  }
+  return null
+}
+
+// Puts dated routines on their day. Each routine's record remembers the date it was planned for
+// (rec.day), so a day is set once: moving or clearing it in openGym afterwards is respected, and
+// only a new date in the Hevy title plans it again (and takes it off the old day). A day that
+// already holds another routine, or a rest day, is left alone with one note. Past dates are skipped.
+function planDatedRoutines(S, hevyRoutines, rmap, R, today = localToday()) {
+  S.dayPlan = S.dayPlan && typeof S.dayPlan === 'object' ? S.dayPlan : {}
+  let dirty = false
+  for (const hr of hevyRoutines) {
+    const ogR = S.routines.find(x => x?.hevyId === hr.id)
+    const rec = rmap[hr.id]
+    if (!ogR || !rec) continue
+    const iso = titleDate(hr.title, today)
+    if ((rec.day || null) === iso) continue
+    if (rec.day && S.dayPlan[rec.day] === ogR.id && rec.day >= today) { delete S.dayPlan[rec.day]; dirty = true }   // date changed
+    delete rec.day; delete rec.dayOg
+    if (!iso || iso < today) continue
+    rec.day = iso; rec.dayOg = ogR.id
+    const cur = S.dayPlan[iso]
+    if (cur === ogR.id) continue
+    if (cur === 'rest' || (cur && S.routines.some(x => x?.id === cur))) {
+      const other = cur === 'rest' ? 'a rest day' : `"${S.routines.find(x => x.id === cur).name}"`
+      R.notes.push(`routine "${ogR.name}" is dated ${iso}, but that day already has ${other} in openGym's plan; left as is`)
+      continue
+    }
+    S.dayPlan[iso] = ogR.id
+    R.routines.planned.push(`${iso} ${ogR.name}`)
+    dirty = true
+  }
+  return dirty
+}
+
 // ------------------------------------------------------------------- run --
 export async function runSync(store, env, log = console.log) {
   const st = store.read()
@@ -272,6 +337,7 @@ export async function runSync(store, env, log = console.log) {
   const opt = {
     routines: env.SYNC_ROUTINES !== 'false',
     deletes: env.SYNC_DELETES !== 'false',
+    plan: env.PLAN_DATED_ROUTINES !== 'false',
     push: env.PUSH_TO_HEVY !== 'false',
     backfill: env.BACKFILL_SINCE || null,
     dry: /^(1|true|yes|on)$/i.test(env.DRY_RUN || ''),
@@ -334,7 +400,7 @@ export async function runSync(store, env, log = console.log) {
     S.routines = Array.isArray(S.routines) ? S.routines : []
     const mapping = structuredClone(st.mapping)
     const rmap = structuredClone(st.rmap)
-    const R = { added: [], updated: [], deleted: [], notes: [], routines: { added: 0, updated: 0, deleted: 0 } }
+    const R = { added: [], updated: [], deleted: [], notes: [], routines: { added: 0, updated: 0, deleted: 0, planned: [] } }
     let ogDirty = false
     dryRun.length = 0
     const resolver = exerciseResolver(S, st, key, write, toHevy.notes, opt.dry)
@@ -375,13 +441,13 @@ export async function runSync(store, env, log = console.log) {
           const before = hashR(ogR)
           takeFromHevy(hr)
           if (hashR(ogR) !== before) R.routines.updated++
-          rmap[hr.id] = { u: hr.updated_at, oh: hashR(ogR) }
+          rmap[hr.id] = { ...rec, u: hr.updated_at, oh: hashR(ogR) }
         } else if (ogChanged && opt.push) {
           const body = await ogRoutineToHevy(ogR, S, resolver, { forPut: true })
           const res = await write('PUT', `/v1/routines/${hr.id}`, body)
           if (opt.dry) continue
           const u = first(res?.routine)?.updated_at || (await hevy('GET', `/v1/routines/${hr.id}`, key))?.routine?.updated_at || new Date().toISOString()
-          rmap[hr.id] = st.rmap[hr.id] = { u, oh: hashR(ogR) }
+          rmap[hr.id] = st.rmap[hr.id] = { ...rec, u, oh: hashR(ogR) }
           store.write(st)
           toHevy.routines++
         }
@@ -391,9 +457,16 @@ export async function runSync(store, env, log = console.log) {
         const live = new Set([...hevyRoutines.map(r => r.id), ...createdInHevy])
         const before = S.routines.length
         S.routines = S.routines.filter(r => !(r?.hevyId && rmap[r.hevyId] && !live.has(r.hevyId)))
-        for (const hid of Object.keys(rmap)) if (!live.has(hid)) delete rmap[hid]
+        for (const hid of Object.keys(rmap)) {
+          if (live.has(hid)) continue
+          const { day, dayOg } = rmap[hid]
+          if (day && dayOg && S.dayPlan?.[day] === dayOg) { delete S.dayPlan[day]; ogDirty = true }   // its plan day goes too
+          delete rmap[hid]
+        }
         if (S.routines.length !== before) { R.routines.deleted += before - S.routines.length; ogDirty = true }
       }
+      // A Hevy routine with a date in its title ("Push Dec 16") goes on that day in openGym's plan.
+      if (opt.plan && planDatedRoutines(S, hevyRoutines, rmap, R)) ogDirty = true
       // Routines made in openGym: create them in Hevy.
       if (opt.push) {
         for (const r of S.routines) {

@@ -16,6 +16,7 @@ services:
       SYNC_INTERVAL_MINUTES: "30"
       SYNC_ROUTINES: "true"          # routines both ways
       SYNC_DELETES: "true"           # deleted in Hevy → removed from openGym
+      PLAN_DATED_ROUTINES: "true"    # "Push Dec 16" in Hevy → on Dec 16 in openGym's plan
       # Roll out in steps: PUSH_TO_HEVY "false" → check openGym → "true" with DRY_RUN "true"
       # → read the log → DRY_RUN "false". Hevy's API can't delete, so a wrong write stays.
       PUSH_TO_HEVY: "false"          # "false" = one-way (Hevy → openGym only)

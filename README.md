@@ -32,7 +32,7 @@ A workout logged in openGym reaches Hevy. Anything that copies Hevy workouts onw
 | `Dockerfile` | Stage 1 clones openGym at `OPENGYM_REF` and bundles its importer and exercise catalogue with esbuild; stage 2 is the sync |
 | `entry.js`, `package.json` | What gets bundled |
 | `src/main.mjs` | Schedule loop, CLI (`sync`, `pair`, `status`, `check`) and Telegram |
-| `src/sync.mjs` | Both directions, conflict handling, exercise mapping |
+| `src/sync.mjs` | Both directions, conflict handling, exercise mapping, dated routines |
 | `compose.example.yml` | Example service next to openGym's API |
 | `.github/workflows/image.yml` | Tests on every push and pull request; publishes the image from `main` and `v*` tags |
 | `test/run-e2e.sh` | Runs the whole end-to-end test locally or in CI |
@@ -51,7 +51,7 @@ Images are published to `ghcr.io/gobinathm/hevy2opengym` for amd64 and arm64. Pi
    ```bash
    docker exec hevy2opengym node src/main.mjs check
    ```
-3. **Pair it with openGym (once).** In openGym, go to **Settings → Account → Pair the mobile app**, then within 5 minutes:
+3. **Pair it with openGym (once).** Open openGym **in a web browser** (the option isn't in the phone app) and go to **Settings → Account → Pair the mobile app**. Confirm with your password or passkey, then within 5 minutes run:
    ```bash
    docker exec hevy2opengym node src/main.mjs pair ABCD1234
    ```
@@ -61,6 +61,25 @@ Images are published to `ghcr.io/gobinathm/hevy2opengym` for amd64 and arm64. Pi
    3. Set `DRY_RUN=false` and run `sync` twice. The second run should report `"changed": false`.
 
    Older openGym workouts are **not** copied to Hevy unless you set `PUSH_SINCE`.
+
+## Dated routines → openGym's plan
+
+Put a date in a Hevy routine's title and the sync puts that routine on that day in openGym's plan (the calendar on the **Plan** tab). The date can be anywhere in the title, in any of these forms:
+
+| Format | Examples |
+|---|---|
+| Month day | `Push Dec 16`, `December 16 Legs`, `Tue Dec 16`, `Dec 16th` |
+| Day month | `16 Dec Pull`, `Legs 16 December` |
+| ISO date | `2026-12-16 Deload` |
+
+- **Year:** add one (`Dec 16, 2027`, `16 Dec 2027`) or leave it out. Without one, the sync takes the date nearest today, so `Jan 3` written in December means next January.
+- **Planned once.** If you move or clear the day in openGym afterwards, the sync leaves it alone. Only a new date in the Hevy title plans the routine again, and takes it off the old day.
+- **Day already taken:** if that day already has another routine or is a rest day, nothing changes and you get one note.
+- **Past dates** are ignored.
+- **Deleted in Hevy:** the routine and the plan day the sync gave it are both removed.
+- **One routine per day.** That's how openGym's plan works.
+
+Reports list these as 📅 *Planned in openGym*. Set `PLAN_DATED_ROUTINES=false` to turn this off.
 
 ## Settings
 
@@ -74,6 +93,7 @@ All settings are environment variables. Put secrets in the `.env` file next to y
 | `SYNC_INTERVAL_MINUTES` | `30` | Time between syncs (minimum 5) |
 | `SYNC_ROUTINES` | `true` | Sync routines both ways |
 | `SYNC_DELETES` | `true` | Deleted in Hevy → removed from openGym |
+| `PLAN_DATED_ROUTINES` | `true` | A Hevy routine with a date in its title goes on that day in openGym's plan |
 | `PUSH_TO_HEVY` | `true` | `false` = one-way, Hevy → openGym only |
 | `DRY_RUN` | `false` | Log every Hevy POST/PUT in full instead of sending it |
 | `PUSH_SINCE` | first run with push on | Also copy openGym workouts from this date (ISO time) to Hevy |
@@ -128,6 +148,7 @@ Run against an openGym **v1.4.3** API server and a mock Hevy API that checks req
 - An openGym conflict during a run that is also pushing: the workout reaches Hevy once.
 - After every change, the next run changes nothing (no echoes).
 - DRY_RUN: no request reaches Hevy, nothing is recorded, and the next live run sends each write once.
+- Dated routines: a routine titled with a date is planned on that day; a day you clear stays cleared; a new date moves it; a taken day gets one note; deleting the routine in Hevy frees its day. The title date formats have their own tests (`test/title-date.test.mjs`).
 
 ## Development
 

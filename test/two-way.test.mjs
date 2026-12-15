@@ -165,4 +165,33 @@ assert.equal((await hv({ dump: true })).workouts.filter(w => w.title === 'Dry op
 r = await sync('12c. quiet again')
 assert.equal(r.changed, false)
 
-console.log('\nALL TWO-WAY + DRY_RUN TESTS PASSED')
+// 13. A Hevy routine with a date in its title goes on that day in openGym's plan
+const fmt = days => { const d = new Date(Date.now() + days * 86400000); return { iso: d.toLocaleDateString('en-CA'), label: d.toLocaleDateString('en-US', { month: 'short', day: 'numeric' }) } }
+const d3 = fmt(3), d5 = fmt(5)
+const benchSets = [{ type: 'normal', weight_kg: 60, reps: 8 }]
+await hv({ addRoutine: { id: 'hr-D', title: `Chest ${d3.label}`, exercises: [{ title: 'Bench Press (Barbell)', rest_seconds: 90, notes: '', exercise_template_id: '79D0BB3A', superset_id: null, sets: benchSets }] } })
+r = await sync('13. dated routine from Hevy')
+assert.deepEqual(r.routines.planned, [`${d3.iso} Chest ${d3.label}`])
+let og = (await ogGet()).state
+const chest = og.routines.find(x => x.hevyId === 'hr-D')
+assert.equal(og.dayPlan[d3.iso], chest.id, 'planned on its day')
+r = await sync('13b. quiet again')
+assert.equal(r.changed, false)
+await ogEdit(S => { delete S.dayPlan[d3.iso] })            // you clear the day in openGym
+r = await sync('13c. a day you cleared is not planned again')
+assert.equal((await ogGet()).state.dayPlan[d3.iso], undefined)
+await hv({ editRoutine: 'hr-D', set: { title: `Chest ${d5.label}` } })
+r = await sync('13d. new date in Hevy')
+og = (await ogGet()).state
+assert.equal(og.dayPlan[d5.iso], chest.id)
+await hv({ addRoutine: { id: 'hr-E', title: `Back ${d5.label}`, exercises: [{ title: 'Bench Press (Barbell)', rest_seconds: 90, notes: '', exercise_template_id: '79D0BB3A', superset_id: null, sets: benchSets }] } })
+r = await sync('13e. same day already taken')
+assert.equal((await ogGet()).state.dayPlan[d5.iso], chest.id, 'the first one keeps the day')
+assert.equal(r.notes.length, 1)
+r = await sync('13f. the note is not repeated')
+assert.equal(r.notes.length, 0)
+await hv({ delRoutine: 'hr-D' })
+r = await sync('13g. dated routine deleted in Hevy')
+assert.equal((await ogGet()).state.dayPlan[d5.iso], undefined, 'its plan day goes with it')
+
+console.log('\nALL TWO-WAY + DRY_RUN + PLAN TESTS PASSED')

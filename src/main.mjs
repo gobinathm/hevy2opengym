@@ -70,6 +70,7 @@ export function messageFor(report, err, st) {
   const rparts = [rt.added && `${rt.added} from Hevy`, rt.updated && `${rt.updated} updated from Hevy`,
     rt.pushed && `${rt.pushed} sent to Hevy`, rt.deleted && `${rt.deleted} removed`].filter(Boolean)
   if (rparts.length) lines.push(`📋 Routines: ${rparts.join(', ')}`)
+  list('📅', 'Planned in openGym', rt.planned)
   for (const n of report.notes || []) lines.push(`ℹ️ ${n}`)
   if (!lines.length) return hadError ? '✅ Hevy ⇄ openGym sync is working again' : null
   return `🏋️ Hevy ⇄ openGym\n${lines.join('\n')}`
