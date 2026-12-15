@@ -157,6 +157,12 @@ test/run-e2e.sh                  # openGym at the Dockerfile's tag + mock Hevy, 
 OPENGYM_REF=v1.4.4 test/run-e2e.sh
 ```
 
+## Credits
+
+The idea comes from [hevy2garmin](https://github.com/drkostas/hevy2garmin) by drkostas, which syncs Hevy workouts to Garmin Connect. Seeing Hevy data flow into Garmin on its own is what started hevy2opengym. This project borrows its approach of a small container that syncs on a schedule, and points it at openGym, in both directions.
+
+Exercise matching from Hevy to openGym uses openGym's own Hevy importer, from [openGym](https://github.com/DuarteSantos8/openGym) by DuarteSantos8.
+
 ## License
 
 AGPL-3.0, because the image bundles code from [openGym](https://github.com/DuarteSantos8/openGym), which is AGPL-3.0. See `LICENSE`.
