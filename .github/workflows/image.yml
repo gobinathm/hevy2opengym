@@ -1,0 +1,110 @@
+# Test, then publish ghcr.io/<owner>/hevy2opengym.
+#   pull request       → tests only
+#   push to main       → tests, then :latest, :og-<openGym tag>, :sha-<short>
+#   tag vX.Y.Z         → tests, then :X.Y.Z, :X.Y, :og-<openGym tag>
+#   Actions → Run      → same as main, optionally for another openGym tag
+# The openGym tag comes from `ARG OPENGYM_REF` in the Dockerfile unless the manual run names one.
+name: image
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      opengym_ref:
+        description: openGym tag to build against (empty = the Dockerfile's)
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: image-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    outputs:
+      opengym_ref: ${{ steps.ref.outputs.value }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: ref
+        env:
+          INPUT_REF: ${{ inputs.opengym_ref }}
+        run: |
+          ref="$INPUT_REF"
+          [ -n "$ref" ] || ref=$(sed -n 's/^ARG OPENGYM_REF=//p' Dockerfile)
+          [[ "$ref" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "bad openGym ref: $ref"; exit 1; }
+          echo "value=$ref" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: End-to-end test (openGym ${{ steps.ref.outputs.value }} + mock Hevy)
+        run: test/run-e2e.sh
+        env:
+          OPENGYM_REF: ${{ steps.ref.outputs.value }}
+          E2E_WORK: ${{ runner.temp }}/e2e
+      - name: Server logs on failure
+        if: failure()
+        run: tail -n 100 "${{ runner.temp }}"/e2e/*.log || true
+
+  publish:
+    needs: test
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    env:
+      OPENGYM_REF: ${{ needs.test.outputs.opengym_ref }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository_owner }}/hevy2opengym
+          tags: |
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=raw,value=og-${{ env.OPENGYM_REF }}
+            type=sha,format=short
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+          labels: |
+            org.opencontainers.image.title=hevy2opengym
+            org.opencontainers.image.description=Two-way Hevy ⇄ openGym sync (openGym ${{ env.OPENGYM_REF }})
+            org.opencontainers.image.licenses=AGPL-3.0-only
+      - name: Smoke-test build (amd64)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          tags: hevy2opengym:smoke
+          build-args: OPENGYM_REF=${{ env.OPENGYM_REF }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Smoke test
+        run: |
+          docker run --rm hevy2opengym:smoke node --input-type=module -e "await import('/app/src/sync.mjs'); console.log('bundle loads')"
+          docker run --rm hevy2opengym:smoke node src/main.mjs bogus 2>&1 | grep -q 'commands:'
+      - name: Build and push (amd64 + arm64)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          build-args: OPENGYM_REF=${{ env.OPENGYM_REF }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          provenance: true
+          sbom: true

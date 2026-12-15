@@ -1,0 +1,30 @@
+# hevy2opengym next to openGym's API. Put secrets in an .env file beside your compose file
+# (HEVY_API_KEY=..., optional TELEGRAM_BOT_TOKEN=... and TELEGRAM_CHAT_ID=...), never in git.
+
+services:
+  hevy2opengym:
+    container_name: hevy2opengym
+    # og-<tag> must match the openGym version your API runs (its exercise ids and importer).
+    image: ghcr.io/gobinathm/hevy2opengym:og-v1.4.3
+    restart: unless-stopped
+    depends_on:
+      - opengym-api
+    environment:
+      TZ: Etc/UTC                    # your zone, e.g. Europe/Lisbon: Hevy times become openGym days in it
+      HEVY_API_KEY: ${HEVY_API_KEY}  # Hevy Pro → Settings → Developer
+      OPENGYM_URL: http://opengym-api:3000
+      SYNC_INTERVAL_MINUTES: "30"
+      SYNC_ROUTINES: "true"          # routines both ways
+      SYNC_DELETES: "true"           # deleted in Hevy → removed from openGym
+      # Roll out in steps: PUSH_TO_HEVY "false" → check openGym → "true" with DRY_RUN "true"
+      # → read the log → DRY_RUN "false". Hevy's API can't delete, so a wrong write stays.
+      PUSH_TO_HEVY: "false"          # "false" = one-way (Hevy → openGym only)
+      DRY_RUN: "true"                # log every Hevy POST/PUT in full instead of sending it
+      # PUSH_SINCE: "2026-12-01T00:00:00Z"     # also copy openGym workouts from this date to Hevy
+      #                                        # (default: only ones logged after the first run with push on)
+      # BACKFILL_SINCE: "2026-01-01T00:00:00Z" # ignore older Hevy workouts
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
+      TELEGRAM_CHAT_ID: ${TELEGRAM_CHAT_ID:-}
+    volumes:
+      - ./hevy2opengym-data:/data    # owned by uid 1000; holds the openGym token and sync state
+    # No ports: it only calls out (Hevy, Telegram) and to openGym's API on the same network.

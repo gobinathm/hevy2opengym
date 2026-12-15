@@ -1,0 +1,573 @@
+// hevy2opengym: two-way sync between Hevy and openGym.
+//
+// Hevy → openGym uses openGym's own importer (frontend/src/lib/import-hevy.js, bundled at build
+// time into dist/hevy-lib.mjs), so exercise matching is what the app's "Import from Hevy" does.
+// openGym → Hevy uses the same id table in reverse, and creates a Hevy custom exercise for
+// anything Hevy doesn't have.
+//
+// Rules
+//   - Workouts and routines go both ways. A change on one side is copied to the other.
+//   - Changed on both sides since the last sync: the newest edit wins.
+//   - Deleted in Hevy → deleted in openGym. Deleted in openGym → stays in Hevy (Hevy's API
+//     cannot delete anything); you get told once so you can delete it there by hand.
+//   - openGym workouts are pushed from PUSH_SINCE on (default: the first two-way run), so old
+//     history isn't copied into Hevy unless you ask.
+import {
+  parseHevyWorkouts, parseHevyRoutines, mergeHevyRoutines, HEVY_ID_MAP, HEVY_TITLE_MAP, EXIDX,
+} from '../dist/hevy-lib.mjs'
+
+const HEVY = process.env.HEVY_API_URL || 'https://api.hevyapp.com'
+const DAY = 86400000
+const LB = 0.45359237
+const sleep = ms => new Promise(r => setTimeout(r, ms))
+const nameKey = n => String(n || '').toLowerCase().replace(/\s+/g, ' ').trim()
+
+// ------------------------------------------------------------------ Hevy --
+export class HevyError extends Error {}
+
+async function hevy(method, path, key, { params, body } = {}) {
+  const url = new URL(path, HEVY)
+  for (const [k, v] of Object.entries(params || {})) if (v != null) url.searchParams.set(k, String(v))
+  for (let attempt = 0; ; attempt++) {
+    const res = await fetch(url, {
+      method,
+      headers: { 'api-key': key, accept: 'application/json', ...(body ? { 'content-type': 'application/json' } : {}) },
+      body: body ? JSON.stringify(body) : undefined,
+    })
+    if (res.status === 401) throw new HevyError('Hevy refused the API key (Hevy Pro required)')
+    if (res.status === 429 && attempt < 3) { await sleep(3000 * (attempt + 1)); continue }
+    if (method === 'GET' && res.status === 404) return null      // page past the end
+    const text = await res.text()
+    let json = null
+    try { json = text ? JSON.parse(text) : null } catch { /* not JSON */ }
+    if (!res.ok) throw new HevyError(`Hevy ${method} ${path} → HTTP ${res.status}${json?.error ? `: ${json.error}` : ''}${json?.message ? ` (${json.message})` : ''}`)
+    return json
+  }
+}
+
+async function hevyPages(path, key, resultKey, pageSize, params = {}) {
+  const out = []
+  for (let page = 1, count = 1; page <= count; page++) {
+    const data = await hevy('GET', path, key, { params: { page, pageSize, ...params } })
+    if (!data) break
+    count = Math.max(1, data.page_count || 1)
+    const batch = data[resultKey] || []
+    out.push(...batch)
+    if (!batch.length) break
+  }
+  return out
+}
+
+const first = v => (Array.isArray(v) ? v[0] : v)
+
+// ---------------------------------------------------------------- openGym --
+export class OpenGymError extends Error {}
+
+export function openGym(baseUrl, getToken) {
+  const call = async (method, path, body) => {
+    const res = await fetch(new URL(path, baseUrl), {
+      method,
+      headers: { authorization: `Bearer ${getToken()}`, accept: 'application/json', ...(body ? { 'content-type': 'application/json' } : {}) },
+      body: body ? JSON.stringify(body) : undefined,
+    })
+    const text = await res.text()
+    let json = null
+    try { json = text ? JSON.parse(text) : null } catch { /* not JSON */ }
+    return { status: res.status, json, text }
+  }
+  const unpaired = () => new OpenGymError('openGym token is no longer valid. Pair again: docker exec hevy2opengym node src/main.mjs pair CODE')
+  return {
+    async redeem(code) {
+      const r = await call('POST', '/api/pair/redeem', { code })
+      if (r.status !== 200 || !r.json?.token) throw new OpenGymError(`Pairing code refused (${r.json?.error || r.status}). Codes last 5 minutes and work once.`)
+      return r.json
+    },
+    async me() {
+      const r = await call('GET', '/api/me')
+      if (r.status === 401) throw unpaired()
+      if (r.status !== 200) throw new OpenGymError(`openGym /api/me → HTTP ${r.status}`)
+      return r.json
+    },
+    async getData() {
+      const r = await call('GET', '/api/data')
+      if (r.status === 401) throw unpaired()
+      if (r.status !== 200) throw new OpenGymError(`openGym GET /api/data → HTTP ${r.status}`)
+      return r.json
+    },
+    putData: (state, baseRev) => call('PUT', '/api/data', { state, baseRev }),
+  }
+}
+
+// --------------------------------------------------------- fingerprints --
+// What counts as "the workout changed": name, time, note and the sets. Fields the app adds on
+// its own (prs, _ts, media) are left out, so opening a workout doesn't look like an edit.
+export const hashW = w => JSON.stringify([w.name || '', w.d, w.start, w.end, w.note || '',
+  (w.entries || []).map(e => [e.id, e.note || '', (e.sets || []).map(s => [s.w ?? null, s.r ?? null, s.sec ?? null, s.min ?? null, s.speed ?? null, s.phase || null, !!s.failure, s.rpe ?? null, s.done !== false])])])
+export const hashR = r => JSON.stringify([r.name || '', r.ex || []])
+const ogTime = x => Number(x?._ts) || 0
+const hevyTime = x => Date.parse(x?.updated_at) || 0
+
+// ------------------------------------------------------ Hevy → openGym --
+function mergeCustoms(S, customs, usedIds) {
+  S.customEx = Array.isArray(S.customEx) ? S.customEx : []
+  const map = {}
+  for (const c of customs || []) {
+    if (!usedIds.has(c.id)) continue
+    const same = S.customEx.find(x => x && x.id !== c.id && nameKey(x.n) === nameKey(c.n))
+    if (same) { map[c.id] = same.id; continue }
+    if (!S.customEx.some(x => x?.id === c.id)) S.customEx.push(c)
+  }
+  return map
+}
+
+function hevyToOg(S, w, templates, routineByHevyId) {
+  const parsed = parseHevyWorkouts([w], templates, { unit: S.unit === 'lb' ? 'lb' : 'kg', customEx: S.customEx || [] })
+  const ow = parsed.workouts[0]
+  if (!ow) return null
+  const idMap = mergeCustoms(S, parsed.customEx, new Set(ow.entries.map(e => e.id)))
+  ow.entries = ow.entries.map(e => (idMap[e.id] ? { ...e, id: idMap[e.id] } : e))
+  const r = w.routine_id ? routineByHevyId.get(w.routine_id) : null
+  if (r) ow.routineId = r.id
+  if (typeof w.description === 'string' && w.description.trim() && !ow.note) ow.note = w.description.trim().slice(0, 2000)
+  return ow
+}
+
+function seedWeights(S, ow) {
+  S.exWeights = S.exWeights && typeof S.exWeights === 'object' ? S.exWeights : {}
+  for (const e of ow.entries) {
+    const mx = Math.max(0, ...e.sets.map(s => s.w || 0), e.topW || 0)
+    if (mx > 0 && (!S.exWeights[e.id] || ow.d >= S.exWeights[e.id].d)) S.exWeights[e.id] = { w: mx, d: ow.d }
+  }
+}
+
+// ------------------------------------------------------ openGym → Hevy --
+const BP_TO_HEVY = {
+  chest: 'chest', back: 'upper_back', shoulders: 'shoulders', 'upper arms': 'biceps', 'lower arms': 'forearms',
+  'upper legs': 'quadriceps', 'lower legs': 'calves', waist: 'abdominals', cardio: 'cardio', neck: 'neck',
+}
+const RPE = [6, 7, 7.5, 8, 8.5, 9, 9.5, 10]
+
+// Finds (or creates in Hevy) the exercise template for an openGym exercise id.
+function exerciseResolver(S, st, key, write, notes, dry) {
+  const byOg = new Map()
+  for (const [hid, ogId] of Object.entries(HEVY_ID_MAP)) {
+    if (!byOg.has(ogId)) byOg.set(ogId, [])
+    byOg.get(ogId).push(hid)
+  }
+  const tplById = () => new Map((st.templates || []).map(t => [t.id, t]))
+  st.exMap = st.exMap || {}
+  return {
+    async resolve(ogId, sampleSets) {
+      const tpl = tplById()
+      if (st.exMap[ogId] && tpl.has(st.exMap[ogId])) return tpl.get(st.exMap[ogId])
+      const custom = (S.customEx || []).find(c => c?.id === ogId)
+      const name = custom?.n || EXIDX[ogId]?.n || ogId
+      // 1. the id table, preferring Hevy's own exercises over custom ones
+      const cands = (byOg.get(ogId) || []).map(id => tpl.get(id)).filter(Boolean).sort((a, b) => Number(!!a.is_custom) - Number(!!b.is_custom))
+      // 2. a Hevy exercise with the same name (covers customs that came from Hevy)
+      const byName = (st.templates || []).find(t => nameKey(t.title) === nameKey(name)
+        || (HEVY_TITLE_MAP[nameKey(t.title)] === ogId && !t.is_custom))
+      let t = cands[0] || byName
+      if (!t) {
+        // 3. make it in Hevy, typed from how the sets were logged
+        const s = (sampleSets || [])[0] || {}
+        const type = s.min != null || s.speed != null ? 'distance_duration'
+          : s.sec != null ? (s.w ? 'weight_duration' : 'duration') : 'weight_reps'
+        const bp = custom?.bp || EXIDX[ogId]?.bp
+        const title = name.replace(/\b\w/g, c => c.toUpperCase()).slice(0, 100)
+        const r = await write('POST', '/v1/exercise_templates', { exercise: {
+          title, exercise_type: type, equipment_category: 'other', muscle_group: BP_TO_HEVY[bp] || 'other', other_muscles: [],
+        } })
+        if (dry) {
+          // Stand-in so the workout/routine body can still be logged; kept out of st so the
+          // first live run creates it for real.
+          return { id: `DRY_RUN:${ogId}`, title, type, is_custom: true }
+        }
+        // Hevy answers {"id": 123} (a number), but templates are used by their UUID string, so
+        // read the list again and take the new custom exercise from it by title.
+        st.templates = await hevyPages('/v1/exercise_templates', key, 'exercise_templates', 100)
+        st.templatesAt = Date.now()
+        t = st.templates.filter(x => x.is_custom && nameKey(x.title) === nameKey(title)).pop()
+          || st.templates.find(x => r?.id != null && String(x.id) === String(r.id))
+        if (!t) {
+          st.templatesAt = 0     // next run re-reads the list and finds it by name (no second copy)
+          throw new HevyError(`Hevy created exercise "${title}" but it is not in the template list yet; the next run will use it`)
+        }
+        notes.push(`created Hevy exercise "${title}"`)
+      }
+      st.exMap[ogId] = t.id
+      return t
+    },
+  }
+}
+
+const toKg = (w, unit) => (w == null || w === '' ? null : Math.round((unit === 'lb' ? Number(w) * LB : Number(w)) * 100) / 100)
+
+function hevySet(s, tplType, unit) {
+  const type = s.phase === 'warmup' ? 'warmup' : s.failure ? 'failure' : 'normal'
+  const kg = toKg(s.w, unit)
+  const dur = s.sec != null ? Math.round(s.sec) : s.min != null ? Math.round(s.min * 60) : null
+  const dist = s.min != null && s.speed ? Math.round(s.speed * (s.min / 60) * 1000) : null
+  const reps = s.r != null ? Math.round(s.r) : null
+  const out = { type }
+  switch (tplType) {
+    case 'reps_only': case 'bodyweight_reps': Object.assign(out, { reps: reps ?? 0 }); break
+    case 'duration': case 'floors_duration': case 'steps_duration': Object.assign(out, { duration_seconds: dur ?? 0 }); break
+    case 'weight_duration': Object.assign(out, { weight_kg: kg ?? 0, duration_seconds: dur ?? 0 }); break
+    case 'distance_duration': Object.assign(out, { distance_meters: dist ?? 0, duration_seconds: dur ?? 0 }); break
+    case 'short_distance_weight': Object.assign(out, { distance_meters: dist ?? 0, weight_kg: kg ?? 0 }); break
+    default: Object.assign(out, { weight_kg: kg ?? 0, reps: reps ?? 0 })     // weight_reps, bodyweight_assisted_reps
+  }
+  if (s.rpe != null && Number(s.rpe) >= 6) out.rpe = RPE.reduce((a, b) => (Math.abs(b - s.rpe) < Math.abs(a - s.rpe) ? b : a))
+  return out
+}
+
+async function ogWorkoutToHevy(w, S, resolver) {
+  const exercises = []
+  for (const e of w.entries || []) {
+    const sets = (e.sets || []).filter(s => s.done !== false)
+    if (!sets.length) continue
+    const t = await resolver.resolve(e.id, sets)
+    exercises.push({ exercise_template_id: t.id, superset_id: null, notes: e.note || null, sets: sets.map(s => hevySet(s, t.type, S.unit)) })
+  }
+  if (!exercises.length) return null
+  return { workout: {
+    title: (w.name || 'Workout').slice(0, 100),
+    description: w.note || null,
+    start_time: new Date(w.start).toISOString(),
+    end_time: new Date(Math.max(w.end || w.start, w.start + 60000)).toISOString(),
+    is_private: false,
+    exercises,
+  } }
+}
+
+async function ogRoutineToHevy(r, S, resolver, { forPut } = {}) {
+  const sg = new Map()
+  const exercises = []
+  for (const e of r.ex || []) {
+    const cardio = e.min != null || e.speed != null
+    const sample = cardio ? [{ min: e.min, speed: e.speed }] : e.mode === 'time' ? [{ sec: e.sec, w: e.weight }] : [{ w: e.weight, r: e.reps }]
+    const t = await resolver.resolve(e.id, sample)
+    const work = { phase: null, w: e.weight, r: e.reps, sec: e.mode === 'time' ? e.sec : null, min: e.min ?? null, speed: e.speed ?? null }
+    const sets = []
+    for (let i = 0; i < Math.min(5, e.warmupSets || 0); i++) sets.push({ ...hevySet({ ...work, phase: 'warmup', w: null }, t.type, S.unit) })
+    for (let i = 0; i < Math.max(1, e.sets || 1); i++) {
+      const s = hevySet(work, t.type, S.unit)
+      if (e.prog === 'double' && e.repsMin && e.reps > e.repsMin && 'reps' in s) { s.rep_range = { start: e.repsMin, end: e.reps }; s.reps = null }
+      sets.push(s)
+    }
+    if (e.sg && !sg.has(e.sg)) sg.set(e.sg, sg.size)
+    exercises.push({ exercise_template_id: t.id, superset_id: e.sg ? sg.get(e.sg) : null, rest_seconds: e.restSec ?? null, notes: e.note || null, sets })
+  }
+  return { routine: { title: (r.name || 'Routine').slice(0, 100), ...(forPut ? {} : { folder_id: null }), notes: '', exercises } }
+}
+
+// ------------------------------------------------------------------- run --
+export async function runSync(store, env, log = console.log) {
+  const st = store.read()
+  if (!st.token) throw new OpenGymError('Not paired with openGym yet: docker exec hevy2opengym node src/main.mjs pair CODE')
+  const og = openGym(env.OPENGYM_URL, () => st.token)
+  const key = env.HEVY_API_KEY
+  if (!key) throw new HevyError('HEVY_API_KEY is not set')
+  const opt = {
+    routines: env.SYNC_ROUTINES !== 'false',
+    deletes: env.SYNC_DELETES !== 'false',
+    push: env.PUSH_TO_HEVY !== 'false',
+    backfill: env.BACKFILL_SINCE || null,
+    dry: /^(1|true|yes|on)$/i.test(env.DRY_RUN || ''),
+  }
+  // Every write to Hevy goes through here. Hevy's API cannot delete, so with DRY_RUN on the
+  // request is logged in full and not sent, and the caller records nothing as synced.
+  const dryRun = []
+  const write = (method, path, body) => {
+    if (!opt.dry) return hevy(method, path, key, { body })
+    dryRun.push(`${method} ${path}`)
+    log(`DRY_RUN would ${method} ${path} ${JSON.stringify(body)}`)
+    return null
+  }
+  if (opt.dry && opt.push) log('DRY_RUN is on: nothing will be sent to Hevy')
+
+  const me = await og.me()
+  if (me?.token) { st.token = me.token; store.write(st); log('openGym token renewed') }
+
+  const runStarted = new Date().toISOString()
+  // Starts at the first run with push on (DRY_RUN counts), not at a one-way run before it.
+  if (opt.push && !st.pushSince) { st.pushSince = env.PUSH_SINCE || runStarted; store.write(st) }
+
+  if (!st.templates || !st.templatesAt || Date.now() - st.templatesAt > DAY) {
+    st.templates = await hevyPages('/v1/exercise_templates', key, 'exercise_templates', 100)
+    st.templatesAt = Date.now()
+  }
+
+  // Hevy workouts changed since the last run (10 min overlap; re-reading is harmless).
+  const events = await hevyPages('/v1/workouts/events', key, 'events', 10, { since: st.lastSince || opt.backfill || '1970-01-01T00:00:00Z' })
+  const latest = new Map(), deleted = new Set()
+  for (const ev of events) {
+    if (ev.type === 'updated' && ev.workout?.id) {
+      const prev = latest.get(ev.workout.id)
+      if (!prev || hevyTime(ev.workout) > hevyTime(prev)) latest.set(ev.workout.id, ev.workout)
+      deleted.delete(ev.workout.id)
+    } else if (ev.type === 'deleted' && ev.id) { deleted.add(ev.id); latest.delete(ev.id) }
+  }
+  const known = new Set(st.templates.map(t => t.id))
+  if ([...latest.values()].some(w => (w.exercises || []).some(e => e.exercise_template_id && !known.has(e.exercise_template_id)))) {
+    st.templates = await hevyPages('/v1/exercise_templates', key, 'exercise_templates', 100)
+    st.templatesAt = Date.now()
+  }
+  const hevyRoutines = opt.routines ? await hevyPages('/v1/routines', key, 'routines', 10) : []
+  const hevyWorkouts = [...latest.values()].sort((a, b) => String(a.start_time).localeCompare(String(b.start_time)))
+
+  // Writes to Hevy are recorded in `st` straight away (and saved), so a retry after an openGym
+  // conflict never creates the same thing in Hevy twice. Changes to openGym are recorded in
+  // copies that only replace `st`'s once openGym has accepted the write.
+  st.mapping = st.mapping || {}   // hevy workout id → { og, u, oh, gone }
+  st.rmap = st.rmap || {}         // hevy routine id → { u, oh, gone }
+  const createdInHevy = new Set()   // routines this run created in Hevy (not in the list fetched above)
+  // What was written to Hevy survives an openGym retry, so it is reported once, from here.
+  const toHevy = { pushed: [], pushedUpdates: [], routines: 0, notes: [] }
+
+  for (let attempt = 1; attempt <= 4; attempt++) {
+    const doc = await og.getData()
+    if (!doc?.state) throw new OpenGymError('openGym has no data for this profile yet. Open the app once, then sync again.')
+    const S = doc.state
+    S.workouts = Array.isArray(S.workouts) ? S.workouts : []
+    S.routines = Array.isArray(S.routines) ? S.routines : []
+    const mapping = structuredClone(st.mapping)
+    const rmap = structuredClone(st.rmap)
+    const R = { added: [], updated: [], deleted: [], notes: [], routines: { added: 0, updated: 0, deleted: 0 } }
+    let ogDirty = false
+    dryRun.length = 0
+    const resolver = exerciseResolver(S, st, key, write, toHevy.notes, opt.dry)
+    const unit = S.unit === 'lb' ? 'lb' : 'kg'
+
+    // Routines pushed to Hevy on an earlier attempt: put their link back on this copy.
+    for (const [hid, rec] of Object.entries(st.rmap)) {
+      if (rec.og) { const r = S.routines.find(x => x?.id === rec.og); if (r && r.hevyId !== hid) { r.hevyId = hid; ogDirty = true } }
+    }
+
+    // ---- routines --------------------------------------------------------
+    if (opt.routines) {
+      const parsedAll = parseHevyRoutines(hevyRoutines, st.templates, { unit, customEx: S.customEx || [] })
+      const parsedById = new Map(parsedAll.routines.map(p => [p.hevyId, p]))
+      const takeFromHevy = hr => {
+        const p = parsedById.get(hr.id)
+        if (!p) return null
+        mergeHevyRoutines(S, { ...parsedAll, routines: [p] })
+        ogDirty = true
+        return S.routines.find(x => x?.hevyId === hr.id)
+      }
+      for (const hr of hevyRoutines) {
+        const ogR = S.routines.find(x => x?.hevyId === hr.id)
+        const rec = rmap[hr.id]
+        if (!ogR) {
+          if (rec) {                                   // deleted in openGym
+            if (!rec.gone) { rec.gone = true; R.notes.push(`routine "${hr.title}" was deleted in openGym; delete it in Hevy by hand`) }
+            continue
+          }
+          const made = takeFromHevy(hr)
+          if (made) { rmap[hr.id] = { u: hr.updated_at, oh: hashR(made) }; R.routines.added++ }
+          continue
+        }
+        const hevyChanged = !rec || rec.u !== hr.updated_at
+        const ogChanged = !!rec?.oh && hashR(ogR) !== rec.oh
+        if (!rec) { takeFromHevy(hr); rmap[hr.id] = { u: hr.updated_at, oh: hashR(ogR) }; continue }   // first sight: Hevy's copy
+        if (hevyChanged && (!ogChanged || hevyTime(hr) >= ogTime(ogR))) {
+          const before = hashR(ogR)
+          takeFromHevy(hr)
+          if (hashR(ogR) !== before) R.routines.updated++
+          rmap[hr.id] = { u: hr.updated_at, oh: hashR(ogR) }
+        } else if (ogChanged && opt.push) {
+          const body = await ogRoutineToHevy(ogR, S, resolver, { forPut: true })
+          const res = await write('PUT', `/v1/routines/${hr.id}`, body)
+          if (opt.dry) continue
+          const u = first(res?.routine)?.updated_at || (await hevy('GET', `/v1/routines/${hr.id}`, key))?.routine?.updated_at || new Date().toISOString()
+          rmap[hr.id] = st.rmap[hr.id] = { u, oh: hashR(ogR) }
+          store.write(st)
+          toHevy.routines++
+        }
+      }
+      // Hevy routines that are gone from Hevy: remove their openGym copy.
+      if (opt.deletes && hevyRoutines.length) {
+        const live = new Set([...hevyRoutines.map(r => r.id), ...createdInHevy])
+        const before = S.routines.length
+        S.routines = S.routines.filter(r => !(r?.hevyId && rmap[r.hevyId] && !live.has(r.hevyId)))
+        for (const hid of Object.keys(rmap)) if (!live.has(hid)) delete rmap[hid]
+        if (S.routines.length !== before) { R.routines.deleted += before - S.routines.length; ogDirty = true }
+      }
+      // Routines made in openGym: create them in Hevy.
+      if (opt.push) {
+        for (const r of S.routines) {
+          if (!r || r.hevyId || !(r.ex || []).length) continue
+          const body = await ogRoutineToHevy(r, S, resolver)
+          const res = await write('POST', '/v1/routines', body)
+          if (opt.dry) continue
+          const made = first(res?.routine)
+          if (!made?.id) throw new HevyError(`Hevy did not return the new routine "${r.name}"`)
+          r.hevyId = made.id
+          createdInHevy.add(made.id)
+          ogDirty = true
+          rmap[made.id] = st.rmap[made.id] = { u: made.updated_at || new Date().toISOString(), oh: hashR(r), og: r.id }
+          store.write(st)
+          toHevy.routines++
+        }
+      }
+    }
+    const routineByHevyId = new Map(S.routines.filter(r => r?.hevyId).map(r => [r.hevyId, r]))
+
+    // ---- workouts: Hevy → openGym ----------------------------------------
+    for (const w of hevyWorkouts) {
+      if (opt.backfill && String(w.start_time) < opt.backfill) continue
+      const m = mapping[w.id]
+      if (m && m.u === w.updated_at) continue                       // nothing new (incl. our own pushes)
+      const ow = hevyToOg(S, w, st.templates, routineByHevyId)
+      if (!ow) continue
+      const title = `${ow.d} ${ow.name}`
+      if (m) {
+        const cur = S.workouts.find(x => x?.id === m.og)
+        if (!cur) { m.u = w.updated_at; continue }                  // deleted in openGym: handled below
+        const ogChanged = !!m.oh && hashW(cur) !== m.oh
+        if (ogChanged && ogTime(cur) > hevyTime(w)) { m.u = w.updated_at; m.hevyLost = true; continue }   // openGym's edit is newer
+        const next = { ...ow, id: cur.id, prs: cur.prs || [], ...(cur.media ? { media: cur.media } : {}), ...(cur.bw != null ? { bw: cur.bw } : {}) }
+        if (hashW(next) !== hashW(cur)) { Object.assign(cur, next); seedWeights(S, cur); R.updated.push(title); ogDirty = true }
+        mapping[w.id] = { og: cur.id, u: w.updated_at, oh: hashW(cur) }
+        continue
+      }
+      // Not linked yet: the same session may already be in openGym (the one-time import, or a
+      // workout this sync pushed whose link was lost). Take it over instead of copying it.
+      const same = S.workouts.find(x => x?.id === ow.id)
+        || S.workouts.find(x => x?.d === ow.d && Math.abs((x.start || 0) - ow.start) < 120000)
+      if (same && !Object.values(mapping).some(v => v.og === same.id)) {
+        if (hashW({ ...ow, id: same.id }) !== hashW(same)) { Object.assign(same, { ...ow, id: same.id, prs: same.prs || [] }); R.updated.push(title); ogDirty = true }
+        mapping[w.id] = { og: same.id, u: w.updated_at, oh: hashW(same) }
+        continue
+      }
+      S.workouts.push(ow)
+      seedWeights(S, ow)
+      mapping[w.id] = { og: ow.id, u: w.updated_at, oh: hashW(ow) }
+      R.added.push(title)
+      ogDirty = true
+    }
+    if (opt.deletes) {
+      for (const hid of deleted) {
+        const m = mapping[hid]
+        if (!m) continue
+        const i = S.workouts.findIndex(x => x?.id === m.og)
+        if (i >= 0) { R.deleted.push(`${S.workouts[i].d} ${S.workouts[i].name}`); S.workouts.splice(i, 1); ogDirty = true }
+        delete mapping[hid]
+      }
+    }
+
+    // ---- workouts: openGym → Hevy ----------------------------------------
+    if (opt.push) {
+      const linked = new Map(Object.entries(mapping).map(([hid, m]) => [m.og, hid]))
+      for (const w of S.workouts) {
+        if (!w?.id || !w.start) continue
+        const hid = linked.get(w.id)
+        if (hid) {
+          const m = mapping[hid]
+          if (!m.oh) { m.oh = hashW(w); continue }                  // linked before two-way: start tracking
+          if (hashW(w) === m.oh) continue
+          const body = await ogWorkoutToHevy(w, S, resolver)
+          if (!body) { m.oh = hashW(w); continue }
+          const res = await write('PUT', `/v1/workouts/${hid}`, body)
+          if (opt.dry) continue
+          const u = first(res?.workout ?? res)?.updated_at || (await hevy('GET', `/v1/workouts/${hid}`, key))?.updated_at || new Date().toISOString()
+          mapping[hid] = st.mapping[hid] = { og: w.id, u, oh: hashW(w) }
+          store.write(st)
+          toHevy.pushedUpdates.push(`${w.d} ${w.name}`)
+          continue
+        }
+        // Not in Hevy yet: only workouts from PUSH_SINCE on, finished, with sets done.
+        if (new Date(w.start).toISOString() < st.pushSince) continue
+        if (!(w.end > w.start)) continue
+        const body = await ogWorkoutToHevy(w, S, resolver)
+        if (!body) continue
+        const res = await write('POST', '/v1/workouts', body)
+        if (opt.dry) continue
+        const made = first(res?.workout ?? res)
+        if (!made?.id) throw new HevyError(`Hevy did not return the new workout "${w.name}"`)
+        mapping[made.id] = st.mapping[made.id] = { og: w.id, u: made.updated_at || new Date().toISOString(), oh: hashW(w) }
+        store.write(st)
+        toHevy.pushed.push(`${w.d} ${w.name}`)
+      }
+      // Linked workouts deleted in openGym: Hevy can't delete, so say so once.
+      for (const [hid, m] of Object.entries(mapping)) {
+        if (m.gone || S.workouts.some(x => x?.id === m.og)) continue
+        m.gone = true
+        const hw = latest.get(hid)
+        R.notes.push(`workout ${hw ? `"${hw.title}" ` : ''}was deleted in openGym; delete it in Hevy by hand`)
+      }
+    }
+
+    if (ogDirty) {
+      S.workouts.sort((a, b) => (a.d === b.d ? (a.start || 0) - (b.start || 0) : a.d < b.d ? -1 : 1))
+      const r = await og.putData(S, doc.rev ?? 0)
+      if (r.status === 409) { log(`openGym changed during the sync (attempt ${attempt}), retrying`); await sleep(500 * attempt); continue }
+      if (r.status !== 200) throw new OpenGymError(`openGym PUT /api/data → HTTP ${r.status}: ${r.text.slice(0, 200)}`)
+    }
+    st.mapping = mapping
+    st.rmap = rmap
+    st.lastSince = new Date(Date.parse(runStarted) - 10 * 60000).toISOString()
+    st.lastRun = runStarted
+    Object.assign(R, { pushed: toHevy.pushed, pushedUpdates: toHevy.pushedUpdates, notes: [...toHevy.notes, ...R.notes], hevyEvents: events.length })
+    R.routines.pushed = toHevy.routines
+    R.dryRun = [...dryRun]
+    R.changed = ogDirty || toHevy.pushed.length + toHevy.pushedUpdates.length + toHevy.routines > 0
+    st.lastReport = R
+    store.write(st)
+    return R
+  }
+  throw new OpenGymError('openGym kept changing during the sync (4 conflicts). Will try again next run.')
+}
+
+// ----------------------------------------------------------- read-only check --
+// `node src/main.mjs check`: GET requests only. Compares what Hevy really returns with what the
+// sync reads, and prints shapes and counts (no workout content). Throws on the first mismatch.
+export async function checkHevy(key, log = console.log) {
+  const problems = []
+  const expect = (ok, msg) => { log(`${ok ? 'ok  ' : 'FAIL'} ${msg}`); if (!ok) problems.push(msg) }
+  const isTime = v => typeof v === 'string' && !Number.isNaN(Date.parse(v))
+  const keys = o => (o && typeof o === 'object' ? Object.keys(o).sort().join(',') : typeof o)
+
+  const tp = await hevy('GET', '/v1/exercise_templates', key, { params: { page: 1, pageSize: 100 } })
+  expect(Array.isArray(tp?.exercise_templates) && Number.isInteger(tp.page_count), `exercise_templates page: ${keys(tp)}`)
+  const tpl = await hevyPages('/v1/exercise_templates', key, 'exercise_templates', 100)
+  const customs = tpl.filter(t => t.is_custom)
+  expect(tpl.every(t => typeof t.id === 'string' && t.title && t.type), `${tpl.length} templates, all with string id, title, type (${customs.length} custom)`)
+  log(`     id formats: ${[...new Set(tpl.map(t => (/^[0-9A-F]{8}$/.test(t.id) ? 'hex8' : /^[0-9a-f-]{36}$/.test(t.id) ? 'uuid' : 'other')))].join(', ')}; types: ${[...new Set(tpl.map(t => t.type))].join(', ')}`)
+  const unknown = Object.keys(HEVY_ID_MAP).filter(id => !tpl.some(t => t.id === id)).length
+  log(`     openGym's Hevy id table: ${Object.keys(HEVY_ID_MAP).length - unknown} of ${Object.keys(HEVY_ID_MAP).length} ids found in your Hevy`)
+
+  const rp = await hevy('GET', '/v1/routines', key, { params: { page: 1, pageSize: 10 } })
+  expect(Array.isArray(rp?.routines), `routines page: ${keys(rp)}`)
+  const r0 = rp?.routines?.[0]
+  if (r0) {
+    expect(typeof r0.id === 'string' && isTime(r0.updated_at), `routine fields: ${keys(r0)}`)
+    const one = await hevy('GET', `/v1/routines/${r0.id}`, key)
+    expect(one?.routine?.id === r0.id && one.routine.updated_at === r0.updated_at, 'GET /v1/routines/{id} → { routine: {…} } with the same updated_at as the list')
+    const s0 = r0.exercises?.[0]?.sets?.[0]
+    if (s0) log(`     routine set fields: ${keys(s0)}`)
+  } else log('     (no routines in Hevy to look at)')
+
+  const ep = await hevy('GET', '/v1/workouts/events', key, { params: { page: 1, pageSize: 10, since: new Date(Date.now() - 60 * DAY).toISOString() } })
+  expect(Array.isArray(ep?.events), `workouts/events page: ${keys(ep)}`)
+  const types = [...new Set((ep?.events || []).map(e => e.type))]
+  expect(types.every(t => t === 'updated' || t === 'deleted'), `event types: ${types.join(', ') || '(none in 60 days)'}`)
+  const up = (ep?.events || []).find(e => e.type === 'updated')
+  if (up) {
+    const w = up.workout
+    expect(typeof w?.id === 'string' && isTime(w.updated_at) && isTime(w.start_time), `updated event workout fields: ${keys(w)}`)
+    const one = await hevy('GET', `/v1/workouts/${w.id}`, key)
+    expect(one?.id === w.id && one.updated_at === w.updated_at, 'GET /v1/workouts/{id} is the bare workout, same updated_at as the feed')
+    const ex = w.exercises?.[0]
+    if (ex) { log(`     exercise fields: ${keys(ex)}`); log(`     set fields: ${keys(ex.sets?.[0])}`) }
+    expect((w.exercises || []).every(e => tpl.some(t => t.id === e.exercise_template_id)), 'every exercise in that workout is in the template list')
+  }
+  const del = (ep?.events || []).find(e => e.type === 'deleted')
+  if (del) expect(typeof del.id === 'string' && isTime(del.deleted_at), `deleted event fields: ${keys(del)}`)
+
+  const past = await hevy('GET', '/v1/routines', key, { params: { page: 9999, pageSize: 10 } })
+  expect(past == null || (Array.isArray(past.routines) && !past.routines.length), `a page past the end → ${past == null ? '404 (handled)' : 'empty list'}`)
+  if (problems.length) throw new HevyError(`${problems.length} check(s) failed:\n- ${problems.join('\n- ')}`)
+  log('All read-only checks passed. Nothing was written to Hevy.')
+}

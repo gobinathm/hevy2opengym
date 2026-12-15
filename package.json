@@ -1,0 +1,8 @@
+{
+  "name": "hevy2opengym",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Two-way Hevy ⇄ openGym sync (workouts, routines)",
+  "license": "AGPL-3.0-only"
+}
