@@ -42,7 +42,7 @@ A workout logged in openGym reaches Hevy. Anything that copies Hevy workouts onw
 
 Images are published to `ghcr.io/gobinathm/hevy2opengym` for amd64 and arm64. Pick the tag `og-<openGym tag>` that matches the openGym API you run.
 
-1. **Add the service.** Copy `compose.example.yml` into the compose file that runs `opengym-api`, put `HEVY_API_KEY` in its `.env`, then create the data folder:
+1. **Add the service.** Copy `compose.example.yml` into the compose file that runs `opengym-api`, put `HEVY_API_KEY` (and optionally the [Telegram](#telegram-optional) values) in its `.env`, then create the data folder:
    ```bash
    mkdir -p hevy2opengym-data && sudo chown 1000:1000 hevy2opengym-data && chmod 700 hevy2opengym-data
    ```
@@ -61,6 +61,47 @@ Images are published to `ghcr.io/gobinathm/hevy2opengym` for amd64 and arm64. Pi
    3. Set `DRY_RUN=false` and run `sync` twice. The second run should report `"changed": false`.
 
    Older openGym workouts are **not** copied to Hevy unless you set `PUSH_SINCE`.
+
+## Settings
+
+All settings are environment variables. Put secrets in the `.env` file next to your compose file, never in git.
+
+| Variable | Default | What it does |
+|---|---|---|
+| `HEVY_API_KEY` | (required) | Your Hevy API key (Hevy Pro → Settings → Developer) |
+| `OPENGYM_URL` | `http://opengym-api:3000` | openGym's API, as the container reaches it |
+| `TZ` | UTC | Your time zone. Hevy times become openGym days in it |
+| `SYNC_INTERVAL_MINUTES` | `30` | Time between syncs (minimum 5) |
+| `SYNC_ROUTINES` | `true` | Sync routines both ways |
+| `SYNC_DELETES` | `true` | Deleted in Hevy → removed from openGym |
+| `PUSH_TO_HEVY` | `true` | `false` = one-way, Hevy → openGym only |
+| `DRY_RUN` | `false` | Log every Hevy POST/PUT in full instead of sending it |
+| `PUSH_SINCE` | first run with push on | Also copy openGym workouts from this date (ISO time) to Hevy |
+| `BACKFILL_SINCE` | (all) | Ignore Hevy workouts older than this (ISO time) |
+| `TELEGRAM_BOT_TOKEN` | (off) | Telegram bot token, for reports. See below |
+| `TELEGRAM_CHAT_ID` | (off) | Chat the bot reports to |
+
+`compose.example.yml` starts with `PUSH_TO_HEVY=false` and `DRY_RUN=true`, for the rollout in Setup.
+
+## Telegram (optional)
+
+The sync can report to Telegram. With either value left empty, Telegram is off and everything still goes to `docker logs hevy2opengym`.
+
+1. **Get a bot token.** Message [@BotFather](https://t.me/BotFather), send `/newbot`, and copy the token. A bot you already have works too.
+2. **Get your chat id.** Send your bot any message, then open `https://api.telegram.org/bot<token>/getUpdates` and copy `message.chat.id`. For a group, add the bot to the group first; group ids start with `-`.
+3. **Add both to `.env`** and recreate the container:
+   ```
+   TELEGRAM_BOT_TOKEN=123456:ABC...
+   TELEGRAM_CHAT_ID=123456789
+   ```
+
+What it sends:
+
+- **One message per sync, only when something changed.** ⬇️ is from Hevy and ⬆️ is to Hevy, with ➕ new, ✏️ updated and 🗑️ removed. Then come routines, and notes such as "deleted in openGym; delete it in Hevy by hand".
+- **Errors once**, not on every run, and "working again" when the sync recovers.
+- **Nothing from DRY_RUN.** Those lines go to the Docker log only.
+
+If a message fails to send, the log shows `telegram: HTTP <code>` and the sync carries on. Telegram limits a message to 4,096 characters, so the first sync's report (your whole Hevy history) may be refused if the history is long; later reports are small.
 
 ## Day to day
 
