@@ -10,7 +10,10 @@
 //   5. HEVY_API_URL=http://localhost:4999 node test/two-way.test.mjs
 import fs from 'node:fs'
 import assert from 'node:assert/strict'
-import { runSync } from '../src/sync.mjs'
+import http from 'node:http'
+import { execFile } from 'node:child_process'
+import { promisify } from 'node:util'
+import { runSync, answerQuestion } from '../src/sync.mjs'
 
 const OG = 'http://localhost:3999', HV = 'http://localhost:4999'
 const cookie = fs.readFileSync('/tmp/cj', 'utf8').split('\n').map(l => l.split('\t')).filter(p => p.length > 6).map(p => `${p[5]}=${p[6]}`).join('; ')
@@ -22,7 +25,8 @@ const hv = async b => (await fetch(`${HV}/control`, { method: 'POST', body: JSON
 
 const f = '/tmp/h2odata/state.json'
 const store = { read: () => { try { return JSON.parse(fs.readFileSync(f)) } catch { return {} } }, write: s => fs.writeFileSync(f, JSON.stringify(s)) }
-const env = { OPENGYM_URL: OG, HEVY_API_KEY: 'test-key' }
+// Steps 1–13 answer every question themselves (HEVY_WRITES=auto); step 14 on asks.
+const env = { OPENGYM_URL: OG, HEVY_API_KEY: 'test-key', HEVY_WRITES: 'auto' }
 const sync = async label => { const r = await runSync(store, env, () => {}); console.log(`\n# ${label}\n`, JSON.stringify({ a: r.added, u: r.updated, d: r.deleted, p: r.pushed, pu: r.pushedUpdates, r: r.routines, n: r.notes })); return r }
 const hevyWrites = async () => (await hv({ dump: true })).log
 
@@ -194,4 +198,163 @@ await hv({ delRoutine: 'hr-D' })
 r = await sync('13g. dated routine deleted in Hevy')
 assert.equal((await ogGet()).state.dayPlan[d5.iso], undefined, 'its plan day goes with it')
 
-console.log('\nALL TWO-WAY + DRY_RUN + PLAN TESTS PASSED')
+// 14. HEVY_WRITES=ask (the default): every write to Hevy waits for an answer.
+const askEnv = { ...env, HEVY_WRITES: 'ask' }
+const runAsk = async label => {
+  const r = await runSync(store, askEnv, () => {})
+  console.log(`\n# ${label}\n`, JSON.stringify({ p: r.pushed, pu: r.pushedUpdates, r: r.routines, w: r.waiting, n: r.notes }))
+  return r
+}
+const pend = () => store.read().pending || {}
+const answer = (pid, c) => { const st = store.read(); answerQuestion(st, st.pending[pid].k, c); store.write(st) }
+const hevyRoutine = async id => (await hv({ dump: true })).routines.find(x => x.id === id)
+const ogRoutine = async hid => (await ogGet()).state.routines.find(x => x.hevyId === hid)
+
+await ogEdit(S => {
+  S.workouts.push({ id: 'ogW4', d: '2026-12-14', start: t0 + 14400000, end: t0 + 16200000, name: 'Asked openGym', routineId: null,
+    entries: [{ id: '0043', sets: [{ w: 70, r: 5, done: true }] }], prs: [], _ts: Date.now() })
+  S.routines.push({ id: 'ogR2', name: 'Asked routine', emoji: 'figureStrength', ex: [{ id: '0043', sets: 3, reps: 5, weight: 90, mode: 'reps', tempo: '3-1-1-0' }], _ts: Date.now() })
+})
+let w0 = (await hevyWrites()).length
+r = await runAsk('14a. new openGym workout and routine: asked, nothing sent')
+assert.equal((await hevyWrites()).length, w0, 'nothing written before an answer')
+assert.equal(r.waiting, 2)
+const kW = pend()['nw:ogW4'].k
+assert.ok(pend()['nw:ogW4'].lines.some(l => l.includes('70×5')), 'the question shows the sets')
+assert.ok(pend()['nr:ogR2'].lines.some(l => l.includes('tempo')), 'says what Hevy has no place for')
+r = await runAsk('14b. asked again: same question, still nothing sent')
+assert.equal(pend()['nw:ogW4'].k, kW)
+assert.equal((await hevyWrites()).length, w0)
+assert.throws(() => answerQuestion(store.read(), kW, 'x'), /answer .* with one of/)
+answer('nw:ogW4', 's'); answer('nr:ogR2', 'n')
+r = await runAsk('14c. answered: send the workout, not the routine')
+assert.deepEqual(r.pushed, ['2026-12-14 Asked openGym'])
+assert.equal(r.routines.pushed, 0)
+assert.equal(Object.keys(pend()).length, 0)
+assert.equal(Object.values(store.read().mapping).find(m => m.og === 'ogW4').from, 'og', 'link remembers it came from openGym')
+r = await runAsk('14d. quiet: a "Don\'t send" is not asked again')
+assert.equal(r.waiting, 0)
+assert.equal(r.changed, false)
+
+// A Hevy routine edited in openGym → asked; "Keep in openGym only" writes nothing and settles it.
+await ogEdit(S => { const x = S.routines.find(q => q.hevyId === 'hr-A'); x.ex[0].reps = 12; x._ts = Date.now() })
+w0 = (await hevyWrites()).length
+r = await runAsk('14e. Hevy routine edited in openGym')
+assert.equal(pend()['ur:hr-A'].from, 'hevy')
+assert.ok(pend()['ur:hr-A'].lines.some(l => l.includes('→')), 'the question shows what changed')
+answer('ur:hr-A', 'k')
+r = await runAsk('14f. kept in openGym only')
+assert.equal((await hevyWrites()).length, w0)
+assert.equal((await ogRoutine('hr-A')).ex[0].reps, 12)
+r = await runAsk('14g. quiet')
+assert.equal(r.waiting, 0)
+assert.equal(r.changed, false)
+
+// openGym-only settings (rest, tempo) are not edits for Hevy.
+await ogEdit(S => { const x = S.routines.find(q => q.hevyId === 'hr-A'); x.ex[0].restSec = 200; x.ex[0].tempo = '2-0-2-0'; x._ts = Date.now() })
+r = await runAsk('14h. openGym-only settings changed')
+assert.equal(r.waiting, 0)
+
+// Edited on both sides: nothing moves until answered. "Use Hevy's" keeps openGym's own settings.
+await hv({ editRoutine: 'hr-A', set: { title: 'Push Day v3' } })
+await ogEdit(S => { const x = S.routines.find(q => q.hevyId === 'hr-A'); x.ex[0].weight = 80; x._ts = Date.now() })
+r = await runAsk('14i. routine edited on both sides')
+assert.ok(pend()['cr:hr-A'])
+assert.ok(pend()['cr:hr-A'].lines.some(l => l.startsWith('openGym:')) && pend()['cr:hr-A'].lines.some(l => l.startsWith('Hevy:')))
+assert.equal((await ogRoutine('hr-A')).name, 'Push Day v2', 'openGym untouched while asked')
+assert.notEqual((await hevyRoutine('hr-A')).exercises[0].sets[1].weight_kg, 80, 'Hevy untouched while asked')
+answer('cr:hr-A', 'h')
+r = await runAsk('14j. answered: use Hevy\'s')
+let x = await ogRoutine('hr-A')
+assert.equal(x.name, 'Push Day v3')
+assert.equal(x.ex[0].weight, 75, "Hevy's weight")
+assert.equal(x.ex[0].restSec, 200, 'openGym rest kept')
+assert.equal(x.ex[0].tempo, '2-0-2-0', 'openGym tempo kept')
+r = await runAsk('14k. quiet')
+assert.equal(r.waiting, 0)
+assert.equal(r.changed, false)
+
+// A workout edited on both sides is held across runs (the Hevy feed shows it once), then "Use openGym's".
+await hv({ edit: 'hw-2', set: { title: 'Push Day (Hevy again)' } })
+await ogEdit(S => { const w = S.workouts.find(q => q.name === 'Push Day (openGym edit)'); w.name = 'Push Day (mine)'; w._ts = Date.now() })
+r = await runAsk('14l. workout edited on both sides')
+const kC = pend()['cw:hw-2'].k
+{ const s = store.read(); s.lastSince = new Date(Date.now() + 1000).toISOString(); store.write(s) }   // the feed moves past it
+r = await runAsk('14m. still held')
+assert.equal(pend()['cw:hw-2'].k, kC, 'same question')
+assert.ok((await ogGet()).state.workouts.some(w => w.name === 'Push Day (mine)'))
+assert.equal((await hv({ dump: true })).workouts.find(w => w.id === 'hw-2').title, 'Push Day (Hevy again)')
+answer('cw:hw-2', 'o')
+r = await runAsk('14n. answered: use openGym\'s')
+assert.deepEqual(r.pushedUpdates, ['2026-12-12 Push Day (mine)'])
+assert.equal((await hv({ dump: true })).workouts.find(w => w.id === 'hw-2').title, 'Push Day (mine)')
+assert.deepEqual(store.read().heldHevy, {})
+r = await runAsk('14o. quiet')
+assert.equal(r.waiting, 0)
+assert.equal(r.changed, false)
+
+// 15. A Hevy routine with different weights and reps per set comes in set by set (an openGym pyramid).
+await hv({ addRoutine: { id: 'hr-P', title: 'Pyramid Bench', exercises: [{ title: 'Bench Press (Barbell)', rest_seconds: 90, notes: '', exercise_template_id: '79D0BB3A', superset_id: null,
+  sets: [{ type: 'warmup', weight_kg: 20, reps: 10 }, { type: 'normal', weight_kg: 31.75, reps: 10 }, { type: 'normal', weight_kg: 36.29, reps: 8 }, { type: 'normal', weight_kg: 36.29, reps: null, rep_range: { start: 6, end: 8 } }] }] } })
+r = await runAsk('15. routine with a weight per set')
+x = await ogRoutine('hr-P')
+assert.deepEqual(x.ex[0].pyramid, [10, 8, 8])
+assert.deepEqual(x.ex[0].pyramidWeight, [31.75, 36.29, 36.29])
+assert.equal(x.ex[0].sets, 3)
+assert.equal(x.ex[0].warmupSets, 1)
+assert.equal(r.waiting, 0)
+
+// 16. Upgrading a version-1 state: links start fresh (no questions, nothing sent), and an untouched
+// old flattened import is replaced by Hevy's set-by-set version.
+{
+  const s = store.read()
+  delete s.v
+  for (const m of Object.values(s.mapping)) m.oh = 'old-style'
+  for (const m of Object.values(s.rmap)) m.oh = 'old-style'
+  store.write(s)
+}
+await ogEdit(S => { const q = S.routines.find(z => z.hevyId === 'hr-P'); q.ex[0] = { id: q.ex[0].id, sets: 3, reps: 10, weight: 31.75, mode: 'reps', warmupSets: 1 } })
+w0 = (await hevyWrites()).length
+r = await runAsk('16. upgrade from version 1')
+assert.equal(r.waiting, 0, 'no questions from the upgrade')
+assert.ok(r.notes.some(n => n.startsWith('upgraded:')))
+assert.equal((await hevyWrites()).length, w0)
+assert.deepEqual((await ogRoutine('hr-P')).ex[0].pyramidWeight, [31.75, 36.29, 36.29], 'old flattened import upgraded')
+assert.equal(store.read().v, 2)
+r = await runAsk('16b. quiet')
+assert.equal(r.changed, false)
+
+// 17. Telegram: the container (src/main.mjs) asks with buttons and acts on a tap.
+const tgCalls = [], tgQueue = []
+let tgMsg = 100
+const tgServer = http.createServer(async (req, res) => {
+  let raw = ''; for await (const c of req) raw += c
+  const method = req.url.split('/').pop(), body = raw ? JSON.parse(raw) : {}
+  tgCalls.push({ method, body })
+  const result = method === 'sendMessage' ? { message_id: ++tgMsg }
+    : method === 'getUpdates' ? tgQueue.splice(0).filter(u => u.update_id >= (body.offset || 0)) : true
+  res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ ok: true, result }))
+}).listen(4998)
+const container = () => promisify(execFile)(process.execPath, ['src/main.mjs', 'sync'], { env: { ...process.env,
+  DATA_DIR: '/tmp/h2odata', OPENGYM_URL: OG, HEVY_API_URL: HV, HEVY_API_KEY: 'test-key',
+  TELEGRAM_BOT_TOKEN: 'bot-token', TELEGRAM_CHAT_ID: '42', TELEGRAM_API_URL: 'http://localhost:4998' } })
+await ogEdit(S => S.workouts.push({ id: 'ogW5', d: '2026-12-14', start: t0 + 18000000, end: t0 + 19800000, name: 'Telegram openGym', routineId: null,
+  entries: [{ id: '0043', sets: [{ w: 50, r: 5, done: true }] }], prs: [], _ts: Date.now() }))
+await container()
+const q = tgCalls.find(c => c.method === 'sendMessage' && c.body.reply_markup)
+assert.ok(q, 'question sent with buttons')
+assert.match(q.body.text, /Telegram openGym/)
+const send = q.body.reply_markup.inline_keyboard[0].find(b => b.text === 'Send to Hevy')
+assert.match(send.callback_data, /^h2o:\d+:s$/)
+const before17 = (await hv({ dump: true })).workouts.filter(w => w.title === 'Telegram openGym').length
+tgQueue.push({ update_id: 7, callback_query: { id: 'cb-other', data: send.callback_data, message: { message_id: tgMsg, chat: { id: 666 } } } })   // someone else's chat: ignored
+await container()
+assert.equal((await hv({ dump: true })).workouts.filter(w => w.title === 'Telegram openGym').length, before17, 'a tap from another chat does nothing')
+tgQueue.push({ update_id: 8, callback_query: { id: 'cb-me', data: send.callback_data, message: { message_id: tgMsg, chat: { id: 42 } } } })
+await container()
+assert.equal((await hv({ dump: true })).workouts.filter(w => w.title === 'Telegram openGym').length, 1, 'sent once after the tap')
+assert.ok(tgCalls.some(c => c.method === 'editMessageText' && c.body.text.endsWith('→ Send to Hevy')), 'the question shows the answer')
+assert.equal(store.read().tgOffset, 9)
+tgServer.close()
+
+console.log('\nALL TWO-WAY + DRY_RUN + PLAN + QUESTION TESTS PASSED')

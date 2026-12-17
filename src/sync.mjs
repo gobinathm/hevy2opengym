@@ -6,8 +6,16 @@
 // anything Hevy doesn't have.
 //
 // Rules
-//   - Workouts and routines go both ways. A change on one side is copied to the other.
-//   - Changed on both sides since the last sync: the newest edit wins.
+//   - Hevy → openGym is automatic: new and changed Hevy workouts and routines are copied in.
+//     A routine update replaces only what Hevy owns (exercises, sets, reps, weights, notes) and
+//     keeps openGym's own settings (rest, progression, tempo, backups, …).
+//   - openGym → Hevy never happens on its own (HEVY_WRITES=ask, the default). Every write is a
+//     question: on Telegram with buttons, or `pending` / `answer` on the command line:
+//       new openGym workout or routine          → Send to Hevy / Don't send
+//       edited in openGym (Hevy unchanged)      → Send to Hevy / Keep in openGym only
+//       edited on both sides                    → Use Hevy's / Use openGym's (nothing moves until then)
+//     HEVY_WRITES=auto answers them itself (send; on both sides, the newest edit wins).
+//   - Every link remembers where the item came from (from: 'hevy' | 'og'), shown in the questions.
 //   - Deleted in Hevy → deleted in openGym. Deleted in openGym → stays in Hevy (Hevy's API
 //     cannot delete anything); you get told once so you can delete it there by hand.
 //   - openGym workouts are pushed from PUSH_SINCE on (default: the first two-way run), so old
@@ -103,9 +111,95 @@ export function openGym(baseUrl, getToken) {
 // its own (prs, _ts, media) are left out, so opening a workout doesn't look like an edit.
 export const hashW = w => JSON.stringify([w.name || '', w.d, w.start, w.end, w.note || '',
   (w.entries || []).map(e => [e.id, e.note || '', (e.sets || []).map(s => [s.w ?? null, s.r ?? null, s.sec ?? null, s.min ?? null, s.speed ?? null, s.phase || null, !!s.failure, s.rpe ?? null, s.done !== false])])])
-export const hashR = r => JSON.stringify([r.name || '', r.ex || []])
+// Routines: only what Hevy owns counts. openGym's own settings (rest, progression, tempo,
+// backups, warm-up ramps, …) can change without it looking like an edit Hevy should get.
+export const OWNED_R = ['id', 'sets', 'reps', 'weight', 'mode', 'sec', 'min', 'speed', 'note', 'sg', 'pyramid', 'pyramidWeight']
+export const hashR = r => JSON.stringify([r.name || '', (r.ex || []).map(e => [e.id, e.sets ?? null, e.reps ?? null, e.weight ?? null,
+  e.mode || null, e.sec ?? null, e.min ?? null, e.speed ?? null, e.note || '', !!e.sg, e.pyramid || null, e.pyramidWeight || null])])
 const ogTime = x => Number(x?._ts) || 0
 const hevyTime = x => Date.parse(x?.updated_at) || 0
+const STATE_VERSION = 2
+
+// ------------------------------------------------------------- questions --
+// Each held-back Hevy write is a question with a short key (for Telegram buttons and the CLI).
+export const CHOICES = {
+  nw: [['s', 'Send to Hevy'], ['n', "Don't send"]],
+  nr: [['s', 'Send to Hevy'], ['n', "Don't send"]],
+  uw: [['s', 'Send to Hevy'], ['k', 'Keep in openGym only']],
+  ur: [['s', 'Send to Hevy'], ['k', 'Keep in openGym only']],
+  cw: [['h', "Use Hevy's"], ['o', "Use openGym's"]],
+  cr: [['h', "Use Hevy's"], ['o', "Use openGym's"]],
+}
+const HEADS = {
+  nw: 'New openGym workout. Send it to Hevy?',
+  nr: 'New openGym routine. Send it to Hevy?',
+  uw: 'Workout edited in openGym. Send the edit to Hevy?',
+  ur: 'Routine edited in openGym. Send the edit to Hevy?',
+  cw: 'Workout edited in both Hevy and openGym. Which one stays?',
+  cr: 'Routine edited in both Hevy and openGym. Which one stays?',
+}
+export function questionText(p) {
+  const from = p.from ? `\n(came from ${p.from === 'og' ? 'openGym' : 'Hevy'})` : ''
+  return `${HEADS[p.kind]}\n${p.title}${from}${p.lines?.length ? '\n' + p.lines.map(l => `• ${l}`).join('\n') : ''}`
+}
+// Records an answer (from Telegram or the CLI). Returns the question, or throws.
+export function answerQuestion(st, key, choice) {
+  const p = Object.values(st.pending || {}).find(x => x.k === String(key))
+  if (!p) throw new Error(`no open question ${key} (already answered or no longer needed)`)
+  const ok = CHOICES[p.kind].find(([c]) => c === choice)
+  if (!ok) throw new Error(`answer ${key} with one of: ${CHOICES[p.kind].map(([c, l]) => `${c} (${l})`).join(', ')}`)
+  st.answers = st.answers || {}
+  st.answers[p.k] = choice
+  return { ...p, label: ok[1] }
+}
+
+// ---------------------------------------------------------- what changed --
+const exName = (S, id) => (S.customEx || []).find(c => c?.id === id)?.n || EXIDX[id]?.n || id
+const num = v => (v == null ? '' : String(Math.round(v * 100) / 100))
+const fmtSet = s => (s[3] != null || s[4] != null ? `${num(s[3])}min${s[4] ? '@' + num(s[4]) : ''}` : s[2] != null ? `${num(s[2])}s${s[0] ? '×' + num(s[0]) : ''}` : `${num(s[0]) || 'bw'}×${num(s[1])}`)
+const more = (lines, max = 6) => (lines.length > max ? [...lines.slice(0, max), `…and ${lines.length - max} more`] : lines)
+function diffList(S, A, B, fmt) {
+  const out = []
+  for (let i = 0; i < Math.max(A.length, B.length); i++) {
+    const a = A[i], b = B[i]
+    if (!a) out.push(`added ${exName(S, b[0])}: ${fmt(b)}`)
+    else if (!b) out.push(`removed ${exName(S, a[0])}`)
+    else if (a[0] !== b[0]) out.push(`${exName(S, a[0])} → ${exName(S, b[0])}`)
+    else if (JSON.stringify(a) !== JSON.stringify(b)) out.push(`${exName(S, a[0])}: ${fmt(a)} → ${fmt(b)}`)
+  }
+  return out
+}
+// a, b: hashW strings
+export function diffW(S, a, b) {
+  const A = JSON.parse(a), B = JSON.parse(b), out = []
+  if (A[0] !== B[0]) out.push(`name: ${A[0]} → ${B[0]}`)
+  if (A[1] !== B[1]) out.push(`date: ${A[1]} → ${B[1]}`)
+  if (A[2] !== B[2] || A[3] !== B[3]) out.push('start or end time')
+  if (A[4] !== B[4]) out.push('workout note')
+  const sets = e => `${(e[2] || []).filter(s => s[8]).map(fmtSet).join(', ')}${e[1] ? ' (note)' : ''}`
+  out.push(...diffList(S, A[5], B[5], sets))
+  return more(out.length ? out : ['set details (RPE, warm-up or failure marks)'])
+}
+export function diffR(S, a, b) {
+  const A = JSON.parse(a), B = JSON.parse(b), out = []
+  if (A[0] !== B[0]) out.push(`name: ${A[0]} → ${B[0]}`)
+  const fmt = e => (e[10] ? e[10].map((r, i) => `${num(e[11]?.[i]) || '–'}×${r}`).join(', ')
+    : e[4] === 'time' ? `${e[1]}×${num(e[5])}s` : e[6] != null ? `${e[1]}×${num(e[6])}min` : `${e[1]}×${e[2]} @ ${num(e[3]) || 'bw'}`) + (e[8] ? ' (note)' : '')
+  out.push(...diffList(S, A[1], B[1], fmt))
+  return more(out.length ? out : ['superset grouping'])
+}
+const SENDABLE = new Set(['id', 'sets', 'reps', 'repsMin', 'weight', 'mode', 'sec', 'min', 'speed', 'note', 'sg', 'warmupSets', 'restSec', 'pyramid', 'pyramidWeight'])
+const NICE = { subs: 'backups', tempo: 'tempo', intensifier: 'intensifier', pyramidRest: 'per-set rest', prog: 'progression rule', hold: 'hold each rep' }
+// openGym settings in a routine that Hevy has no place for.
+function lostInHevy(r) {
+  const keys = new Set()
+  for (const e of r.ex || []) for (const [k, v] of Object.entries(e)) {
+    if (SENDABLE.has(k) || v == null || v === false || v === 0 || v === '' || (Array.isArray(v) && !v.length)) continue
+    if (k === 'prog' && v === 'double') continue           // a rep range in Hevy
+    keys.add(NICE[k] || k)
+  }
+  return keys.size ? [`Hevy has no place for: ${[...keys].join(', ')} (kept in openGym)`] : []
+}
 
 // ------------------------------------------------------ Hevy → openGym --
 function mergeCustoms(S, customs, usedIds) {
@@ -156,8 +250,10 @@ function exerciseResolver(S, st, key, write, notes, dry) {
   }
   const tplById = () => new Map((st.templates || []).map(t => [t.id, t]))
   st.exMap = st.exMap || {}
+  const previewNew = new Map()   // ogId → title of a Hevy exercise that sending would create
   return {
-    async resolve(ogId, sampleSets) {
+    previewNew,
+    async resolve(ogId, sampleSets, { preview } = {}) {
       const tpl = tplById()
       if (st.exMap[ogId] && tpl.has(st.exMap[ogId])) return tpl.get(st.exMap[ogId])
       const custom = (S.customEx || []).find(c => c?.id === ogId)
@@ -175,6 +271,7 @@ function exerciseResolver(S, st, key, write, notes, dry) {
           : s.sec != null ? (s.w ? 'weight_duration' : 'duration') : 'weight_reps'
         const bp = custom?.bp || EXIDX[ogId]?.bp
         const title = name.replace(/\b\w/g, c => c.toUpperCase()).slice(0, 100)
+        if (preview) { previewNew.set(ogId, title); return { id: `NEW:${ogId}`, title, type, is_custom: true } }
         const r = await write('POST', '/v1/exercise_templates', { exercise: {
           title, exercise_type: type, equipment_category: 'other', muscle_group: BP_TO_HEVY[bp] || 'other', other_muscles: [],
         } })
@@ -222,12 +319,12 @@ function hevySet(s, tplType, unit) {
   return out
 }
 
-async function ogWorkoutToHevy(w, S, resolver) {
+async function ogWorkoutToHevy(w, S, resolver, { preview } = {}) {
   const exercises = []
   for (const e of w.entries || []) {
     const sets = (e.sets || []).filter(s => s.done !== false)
     if (!sets.length) continue
-    const t = await resolver.resolve(e.id, sets)
+    const t = await resolver.resolve(e.id, sets, { preview })
     exercises.push({ exercise_template_id: t.id, superset_id: null, notes: e.note || null, sets: sets.map(s => hevySet(s, t.type, S.unit)) })
   }
   if (!exercises.length) return null
@@ -241,17 +338,23 @@ async function ogWorkoutToHevy(w, S, resolver) {
   } }
 }
 
-async function ogRoutineToHevy(r, S, resolver, { forPut } = {}) {
+async function ogRoutineToHevy(r, S, resolver, { forPut, preview } = {}) {
   const sg = new Map()
   const exercises = []
   for (const e of r.ex || []) {
     const cardio = e.min != null || e.speed != null
     const sample = cardio ? [{ min: e.min, speed: e.speed }] : e.mode === 'time' ? [{ sec: e.sec, w: e.weight }] : [{ w: e.weight, r: e.reps }]
-    const t = await resolver.resolve(e.id, sample)
+    const t = await resolver.resolve(e.id, sample, { preview })
     const work = { phase: null, w: e.weight, r: e.reps, sec: e.mode === 'time' ? e.sec : null, min: e.min ?? null, speed: e.speed ?? null }
     const sets = []
     for (let i = 0; i < Math.min(5, e.warmupSets || 0); i++) sets.push({ ...hevySet({ ...work, phase: 'warmup', w: null }, t.type, S.unit) })
-    for (let i = 0; i < Math.max(1, e.sets || 1); i++) {
+    if (Array.isArray(e.pyramid) && e.pyramid.length && (e.mode || 'reps') === 'reps') {
+      // Pyramid: one Hevy set per target, with its own weight when one is planned. "max" → a failure set.
+      e.pyramid.forEach((rp, i) => {
+        const w = Number(e.pyramidWeight?.[i]) > 0 ? e.pyramidWeight[i] : e.weight
+        sets.push(hevySet({ ...work, w, r: rp === 'max' ? 0 : rp, failure: rp === 'max' }, t.type, S.unit))
+      })
+    } else for (let i = 0; i < Math.max(1, e.sets || 1); i++) {
       const s = hevySet(work, t.type, S.unit)
       if (e.prog === 'double' && e.repsMin && e.reps > e.repsMin && 'reps' in s) { s.rep_range = { start: e.repsMin, end: e.reps }; s.reps = null }
       sets.push(s)
@@ -260,6 +363,52 @@ async function ogRoutineToHevy(r, S, resolver, { forPut } = {}) {
     exercises.push({ exercise_template_id: t.id, superset_id: e.sg ? sg.get(e.sg) : null, rest_seconds: e.restSec ?? null, notes: e.note || null, sets })
   }
   return { routine: { title: (r.name || 'Routine').slice(0, 100), ...(forPut ? {} : { folder_id: null }), notes: '', exercises } }
+}
+
+// ------------------------------------------------ Hevy routines, set by set --
+// openGym's importer plans every work set like the first one. A Hevy routine whose work sets
+// differ (31.75 kg ×10, 36.29 kg ×8, …) becomes an openGym pyramid instead: one rep target and
+// one weight per set (pyramid / pyramidWeight, at most 10 sets), so nothing is flattened.
+const PYRAMID_MAX_SETS = 10
+function setBySet(cfg, he, unit) {
+  if ((cfg.mode || 'reps') !== 'reps' || cfg.min != null) return
+  const work = (he.sets || []).filter(s => !/warm/i.test(String(s.type || '')))
+  const reps = work.map(s => s.reps ?? s.rep_range?.end ?? null)
+  if (work[0]?.reps == null && work[0]?.rep_range?.end) cfg.reps = Math.round(work[0].rep_range.end)   // a rep range, not "10"
+  if (work.length < 2 || work.length > PYRAMID_MAX_SETS) return
+  const kg = work.map(s => Number(s.weight_kg) || 0)
+  if (reps.every(r => r === reps[0]) && kg.every(w => w === kg[0])) return
+  cfg.pyramid = reps.map(r => (r == null || r < 1 ? cfg.reps : Math.round(r)))
+  const wl = kg.map(w => (w > 0 ? Math.round((unit === 'lb' ? w / LB : w) * 100) / 100 : 0))
+  if (wl.some(w => w > 0)) cfg.pyramidWeight = wl
+  cfg.sets = work.length
+}
+// parseHevyRoutines, then set by set. Also returns the plain parse, to tell an untouched old
+// import (which can be upgraded in place) from a routine edited in openGym.
+function parseRoutines(hevyRoutines, templates, opts) {
+  const plain = parseHevyRoutines(hevyRoutines, templates, opts)
+  const rich = structuredClone(plain)
+  const byId = new Map(rich.routines.map(p => [p.hevyId, p]))
+  for (const hr of hevyRoutines) {
+    const p = byId.get(hr.id)
+    if (!p) continue
+    // which Hevy exercises the importer kept (it skips ones it can't place), in order
+    const kept = (hr.exercises || []).filter(he => parseHevyRoutines([{ ...hr, exercises: [he] }], templates, opts).routines.length)
+    if (kept.length === p.ex.length) kept.forEach((he, i) => setBySet(p.ex[i], he, opts.unit))
+  }
+  return { plain, rich }
+}
+// A Hevy update replaces what Hevy owns and keeps openGym's own settings per exercise.
+function keepExtras(newEx, oldEx) {
+  const used = new Set()
+  return newEx.map(e => {
+    const i = oldEx.findIndex((o, j) => !used.has(j) && o.id === e.id)
+    if (i < 0) return e
+    used.add(i)
+    const extras = Object.fromEntries(Object.entries(oldEx[i]).filter(([k]) => !OWNED_R.includes(k)
+      && !(k === 'warmupSets' && 'warmupSets' in e) && !(k === 'pyramidRest' && !e.pyramid) && !(k === 'repsMin' && e.pyramid)))
+    return { ...extras, ...e }
+  })
 }
 
 // ------------------------------------------------------- dated routines --
@@ -341,6 +490,7 @@ export async function runSync(store, env, log = console.log) {
     push: env.PUSH_TO_HEVY !== 'false',
     backfill: env.BACKFILL_SINCE || null,
     dry: /^(1|true|yes|on)$/i.test(env.DRY_RUN || ''),
+    auto: String(env.HEVY_WRITES || 'ask').toLowerCase() === 'auto',
   }
   // Every write to Hevy goes through here. Hevy's API cannot delete, so with DRY_RUN on the
   // request is logged in full and not sent, and the caller records nothing as synced.
@@ -360,6 +510,35 @@ export async function runSync(store, env, log = console.log) {
   // Starts at the first run with push on (DRY_RUN counts), not at a one-way run before it.
   if (opt.push && !st.pushSince) { st.pushSince = env.PUSH_SINCE || runStarted; store.write(st) }
 
+  // ---- questions (HEVY_WRITES=ask) ------------------------------------------
+  // A question stays open, with the same key, while the item is as it was when asked. If the item
+  // changes again, it is asked anew (the old answer no longer applies). Answers live in st.answers.
+  st.pending = st.pending || {}
+  st.answers = st.answers || {}
+  st.skipped = st.skipped || {}     // "Don't send" answers: pid → fingerprint (asked again if it changes)
+  st.heldHevy = st.heldHevy || {}   // Hevy workouts waiting on a both-sides question (the feed shows them once)
+  const seen = new Set(), stale = []
+  const ask = (pid, q) => {
+    seen.add(pid)
+    if (opt.auto) return q.auto
+    let p = st.pending[pid]
+    if (p && p.sig !== q.sig) { if (p.msg) stale.push(p.msg); delete st.answers[p.k]; p = null }
+    if (!p) {
+      st.nextKey = (st.nextKey || 0) + 1
+      p = st.pending[pid] = { k: String(st.nextKey), kind: q.kind, sig: q.sig, at: runStarted }
+    }
+    Object.assign(p, { title: q.title, from: q.from || null, lines: q.lines || [] })
+    store.write(st)
+    return st.answers[p.k] || null
+  }
+  const done = pid => {
+    const p = st.pending[pid]
+    if (!p) return
+    delete st.answers[p.k]
+    delete st.pending[pid]
+    store.write(st)
+  }
+
   if (!st.templates || !st.templatesAt || Date.now() - st.templatesAt > DAY) {
     st.templates = await hevyPages('/v1/exercise_templates', key, 'exercise_templates', 100)
     st.templatesAt = Date.now()
@@ -375,6 +554,10 @@ export async function runSync(store, env, log = console.log) {
       deleted.delete(ev.workout.id)
     } else if (ev.type === 'deleted' && ev.id) { deleted.add(ev.id); latest.delete(ev.id) }
   }
+  for (const [hid, w] of Object.entries(st.heldHevy)) {
+    if (deleted.has(hid)) { delete st.heldHevy[hid]; continue }
+    if (!latest.has(hid) || hevyTime(w) > hevyTime(latest.get(hid))) latest.set(hid, w)
+  }
   const known = new Set(st.templates.map(t => t.id))
   if ([...latest.values()].some(w => (w.exercises || []).some(e => e.exercise_template_id && !known.has(e.exercise_template_id)))) {
     st.templates = await hevyPages('/v1/exercise_templates', key, 'exercise_templates', 100)
@@ -386,8 +569,8 @@ export async function runSync(store, env, log = console.log) {
   // Writes to Hevy are recorded in `st` straight away (and saved), so a retry after an openGym
   // conflict never creates the same thing in Hevy twice. Changes to openGym are recorded in
   // copies that only replace `st`'s once openGym has accepted the write.
-  st.mapping = st.mapping || {}   // hevy workout id → { og, u, oh, gone }
-  st.rmap = st.rmap || {}         // hevy routine id → { u, oh, gone }
+  st.mapping = st.mapping || {}   // hevy workout id → { og, u, oh, from, gone }
+  st.rmap = st.rmap || {}         // hevy routine id → { u, oh, from, og, day, dayOg, gone }
   const createdInHevy = new Set()   // routines this run created in Hevy (not in the list fetched above)
   // What was written to Hevy survives an openGym retry, so it is reported once, from here.
   const toHevy = { pushed: [], pushedUpdates: [], routines: 0, notes: [] }
@@ -405,6 +588,27 @@ export async function runSync(store, env, log = console.log) {
     dryRun.length = 0
     const resolver = exerciseResolver(S, st, key, write, toHevy.notes, opt.dry)
     const unit = S.unit === 'lb' ? 'lb' : 'kg'
+    const afterSave = []   // questions settled by this openGym write: closed once it is accepted
+    const conflicted = new Set(), sendAnyway = new Set()
+    const creates = () => [...resolver.previewNew.values()].map(t => `creates Hevy exercise "${t}"`)
+
+    // Before version 2 every openGym difference counted as an edit to send back, so openGym's own
+    // touches and settings Hevy doesn't have looked like edits. Every link starts afresh from what
+    // openGym holds now; from here on only real edits are asked about.
+    if ((st.v || 1) < STATE_VERSION) {
+      let n = 0
+      for (const [hid, m] of Object.entries(mapping)) {
+        const cur = S.workouts.find(x => x?.id === m.og)
+        mapping[hid] = { ...m, from: m.from || 'hevy', ...(cur ? { oh: hashW(cur) } : {}) }
+        n++
+      }
+      for (const [hid, rec] of Object.entries(rmap)) {
+        const r = S.routines.find(x => x?.hevyId === hid)
+        rmap[hid] = { ...rec, from: rec.from || (rec.og ? 'og' : 'hevy'), ...(r ? { oh: hashR(r) } : {}) }
+        n++
+      }
+      if (n) R.notes.push(`upgraded: ${n} existing links start fresh from what openGym holds now (nothing sent to Hevy)`)
+    }
 
     // Routines pushed to Hevy on an earlier attempt: put their link back on this copy.
     for (const [hid, rec] of Object.entries(st.rmap)) {
@@ -413,14 +617,28 @@ export async function runSync(store, env, log = console.log) {
 
     // ---- routines --------------------------------------------------------
     if (opt.routines) {
-      const parsedAll = parseHevyRoutines(hevyRoutines, st.templates, { unit, customEx: S.customEx || [] })
-      const parsedById = new Map(parsedAll.routines.map(p => [p.hevyId, p]))
+      const { plain, rich } = parseRoutines(hevyRoutines, st.templates, { unit, customEx: S.customEx || [] })
+      const richById = new Map(rich.routines.map(p => [p.hevyId, p]))
+      const plainById = new Map(plain.routines.map(p => [p.hevyId, p]))
       const takeFromHevy = hr => {
-        const p = parsedById.get(hr.id)
+        const p = richById.get(hr.id)
         if (!p) return null
-        mergeHevyRoutines(S, { ...parsedAll, routines: [p] })
+        const old = S.routines.find(x => x?.hevyId === hr.id)
+        const oldEx = old ? structuredClone(old.ex || []) : null
+        mergeHevyRoutines(S, { ...rich, routines: [p] })
+        const now = S.routines.find(x => x?.hevyId === hr.id)
+        if (now && oldEx) now.ex = keepExtras(now.ex, oldEx)
         ogDirty = true
-        return S.routines.find(x => x?.hevyId === hr.id)
+        return now
+      }
+      const pushRoutine = async (hr, ogR, rec, pid) => {
+        const body = await ogRoutineToHevy(ogR, S, resolver, { forPut: true })
+        const res = await write('PUT', `/v1/routines/${hr.id}`, body)
+        if (opt.dry) return
+        const u = first(res?.routine)?.updated_at || (await hevy('GET', `/v1/routines/${hr.id}`, key))?.routine?.updated_at || new Date().toISOString()
+        rmap[hr.id] = st.rmap[hr.id] = { ...rec, u, oh: hashR(ogR) }
+        done(pid)
+        toHevy.routines++
       }
       for (const hr of hevyRoutines) {
         const ogR = S.routines.find(x => x?.hevyId === hr.id)
@@ -431,26 +649,49 @@ export async function runSync(store, env, log = console.log) {
             continue
           }
           const made = takeFromHevy(hr)
-          if (made) { rmap[hr.id] = { u: hr.updated_at, oh: hashR(made) }; R.routines.added++ }
+          if (made) { rmap[hr.id] = { u: hr.updated_at, oh: hashR(made), from: 'hevy' }; R.routines.added++ }
           continue
         }
-        const hevyChanged = !rec || rec.u !== hr.updated_at
-        const ogChanged = !!rec?.oh && hashR(ogR) !== rec.oh
-        if (!rec) { takeFromHevy(hr); rmap[hr.id] = { u: hr.updated_at, oh: hashR(ogR) }; continue }   // first sight: Hevy's copy
-        if (hevyChanged && (!ogChanged || hevyTime(hr) >= ogTime(ogR))) {
-          const before = hashR(ogR)
-          takeFromHevy(hr)
-          if (hashR(ogR) !== before) R.routines.updated++
-          rmap[hr.id] = { ...rec, u: hr.updated_at, oh: hashR(ogR) }
-        } else if (ogChanged && opt.push) {
-          const body = await ogRoutineToHevy(ogR, S, resolver, { forPut: true })
-          const res = await write('PUT', `/v1/routines/${hr.id}`, body)
-          if (opt.dry) continue
-          const u = first(res?.routine)?.updated_at || (await hevy('GET', `/v1/routines/${hr.id}`, key))?.routine?.updated_at || new Date().toISOString()
-          rmap[hr.id] = st.rmap[hr.id] = { ...rec, u, oh: hashR(ogR) }
-          store.write(st)
-          toHevy.routines++
+        if (!rec) { const x = takeFromHevy(hr); rmap[hr.id] = { u: hr.updated_at, oh: hashR(x || ogR), from: 'hevy' }; continue }   // first sight: Hevy's copy
+        const hevyChanged = rec.u !== hr.updated_at
+        const ogChanged = !!rec.oh && hashR(ogR) !== rec.oh
+        if (!ogChanged) {
+          const p = plainById.get(hr.id), q = richById.get(hr.id)
+          // Hevy changed, or an untouched old (flattened) import: take Hevy's, set by set.
+          const upgrade = !hevyChanged && p && q && hashR(p) === hashR(ogR) && hashR(q) !== hashR(ogR)
+          if (hevyChanged || upgrade) {
+            const before = hashR(ogR)
+            const x = takeFromHevy(hr) || ogR
+            if (hashR(x) !== before) R.routines.updated++
+            rmap[hr.id] = { ...rec, u: hr.updated_at, oh: hashR(x) }
+          }
+          continue
         }
+        if (!opt.push) {                               // one-way: Hevy's edits still come in
+          if (hevyChanged) { const x = takeFromHevy(hr) || ogR; R.routines.updated++; rmap[hr.id] = { ...rec, u: hr.updated_at, oh: hashR(x) } }
+          continue
+        }
+        if (!hevyChanged) {                            // edited in openGym only
+          resolver.previewNew.clear()
+          await ogRoutineToHevy(ogR, S, resolver, { forPut: true, preview: true })
+          const pid = `ur:${hr.id}`
+          const c = ask(pid, { kind: 'ur', auto: 's', sig: hashR(ogR), title: ogR.name, from: rec.from,
+            lines: [...diffR(S, rec.oh, hashR(ogR)), ...lostInHevy(ogR), ...creates()] })
+          if (c === 'k') { rmap[hr.id] = { ...rec, oh: hashR(ogR) }; afterSave.push(pid) }
+          else if (c === 's') await pushRoutine(hr, ogR, rec, pid)
+          continue
+        }
+        // edited on both sides
+        const pid = `cr:${hr.id}`
+        const hevyHash = richById.get(hr.id) ? hashR(richById.get(hr.id)) : rec.oh
+        const c = ask(pid, { kind: 'cr', auto: hevyTime(hr) >= ogTime(ogR) ? 'h' : 'o', sig: `${hashR(ogR)}|${hr.updated_at}`, title: ogR.name, from: rec.from,
+          lines: [...diffR(S, rec.oh, hashR(ogR)).map(l => `openGym: ${l}`), ...diffR(S, rec.oh, hevyHash).map(l => `Hevy: ${l}`)] })
+        if (c === 'h') {
+          const x = takeFromHevy(hr) || ogR
+          R.routines.updated++
+          rmap[hr.id] = { ...rec, u: hr.updated_at, oh: hashR(x) }
+          afterSave.push(pid)
+        } else if (c === 'o') await pushRoutine(hr, ogR, rec, pid)
       }
       // Hevy routines that are gone from Hevy: remove their openGym copy.
       if (opt.deletes && hevyRoutines.length) {
@@ -467,10 +708,18 @@ export async function runSync(store, env, log = console.log) {
       }
       // A Hevy routine with a date in its title ("Push Dec 16") goes on that day in openGym's plan.
       if (opt.plan && planDatedRoutines(S, hevyRoutines, rmap, R)) ogDirty = true
-      // Routines made in openGym: create them in Hevy.
+      // Routines made in openGym: create them in Hevy, once you say so.
       if (opt.push) {
         for (const r of S.routines) {
           if (!r || r.hevyId || !(r.ex || []).length) continue
+          const pid = `nr:${r.id}`
+          if (st.skipped[pid] === hashR(r)) continue
+          resolver.previewNew.clear()
+          const preview = await ogRoutineToHevy(r, S, resolver, { preview: true })
+          const c = ask(pid, { kind: 'nr', auto: 's', sig: hashR(r), title: r.name, from: 'og',
+            lines: [`${preview.routine.exercises.length} exercises`, ...lostInHevy(r), ...creates()] })
+          if (c === 'n') { st.skipped[pid] = hashR(r); done(pid); continue }
+          if (c !== 's') continue
           const body = await ogRoutineToHevy(r, S, resolver)
           const res = await write('POST', '/v1/routines', body)
           if (opt.dry) continue
@@ -479,8 +728,8 @@ export async function runSync(store, env, log = console.log) {
           r.hevyId = made.id
           createdInHevy.add(made.id)
           ogDirty = true
-          rmap[made.id] = st.rmap[made.id] = { u: made.updated_at || new Date().toISOString(), oh: hashR(r), og: r.id }
-          store.write(st)
+          rmap[made.id] = st.rmap[made.id] = { u: made.updated_at || new Date().toISOString(), oh: hashR(r), og: r.id, from: 'og' }
+          done(pid)
           toHevy.routines++
         }
       }
@@ -491,7 +740,7 @@ export async function runSync(store, env, log = console.log) {
     for (const w of hevyWorkouts) {
       if (opt.backfill && String(w.start_time) < opt.backfill) continue
       const m = mapping[w.id]
-      if (m && m.u === w.updated_at) continue                       // nothing new (incl. our own pushes)
+      if (m && m.u === w.updated_at) { delete st.heldHevy[w.id]; continue }   // nothing new (incl. our own pushes)
       const ow = hevyToOg(S, w, st.templates, routineByHevyId)
       if (!ow) continue
       const title = `${ow.d} ${ow.name}`
@@ -499,10 +748,18 @@ export async function runSync(store, env, log = console.log) {
         const cur = S.workouts.find(x => x?.id === m.og)
         if (!cur) { m.u = w.updated_at; continue }                  // deleted in openGym: handled below
         const ogChanged = !!m.oh && hashW(cur) !== m.oh
-        if (ogChanged && ogTime(cur) > hevyTime(w)) { m.u = w.updated_at; m.hevyLost = true; continue }   // openGym's edit is newer
+        if (ogChanged && opt.push) {                                // edited on both sides
+          const pid = `cw:${w.id}`
+          const c = ask(pid, { kind: 'cw', auto: ogTime(cur) > hevyTime(w) ? 'o' : 'h', sig: `${hashW(cur)}|${w.updated_at}`, title: `${cur.d} ${cur.name}`, from: m.from,
+            lines: [...diffW(S, m.oh, hashW(cur)).map(l => `openGym: ${l}`), ...diffW(S, m.oh, hashW({ ...ow, id: cur.id })).map(l => `Hevy: ${l}`)] })
+          if (!c) { st.heldHevy[w.id] = w; conflicted.add(w.id); continue }   // nothing moves until you answer
+          if (c === 'o') { st.heldHevy[w.id] = w; sendAnyway.add(w.id); continue }   // sent below
+          afterSave.push(pid)
+        }
         const next = { ...ow, id: cur.id, prs: cur.prs || [], ...(cur.media ? { media: cur.media } : {}), ...(cur.bw != null ? { bw: cur.bw } : {}) }
         if (hashW(next) !== hashW(cur)) { Object.assign(cur, next); seedWeights(S, cur); R.updated.push(title); ogDirty = true }
-        mapping[w.id] = { og: cur.id, u: w.updated_at, oh: hashW(cur) }
+        mapping[w.id] = { ...m, og: cur.id, u: w.updated_at, oh: hashW(cur) }
+        afterSave.push(`held:${w.id}`)
         continue
       }
       // Not linked yet: the same session may already be in openGym (the one-time import, or a
@@ -511,12 +768,12 @@ export async function runSync(store, env, log = console.log) {
         || S.workouts.find(x => x?.d === ow.d && Math.abs((x.start || 0) - ow.start) < 120000)
       if (same && !Object.values(mapping).some(v => v.og === same.id)) {
         if (hashW({ ...ow, id: same.id }) !== hashW(same)) { Object.assign(same, { ...ow, id: same.id, prs: same.prs || [] }); R.updated.push(title); ogDirty = true }
-        mapping[w.id] = { og: same.id, u: w.updated_at, oh: hashW(same) }
+        mapping[w.id] = { og: same.id, u: w.updated_at, oh: hashW(same), from: 'hevy' }
         continue
       }
       S.workouts.push(ow)
       seedWeights(S, ow)
-      mapping[w.id] = { og: ow.id, u: w.updated_at, oh: hashW(ow) }
+      mapping[w.id] = { og: ow.id, u: w.updated_at, oh: hashW(ow), from: 'hevy' }
       R.added.push(title)
       ogDirty = true
     }
@@ -537,30 +794,46 @@ export async function runSync(store, env, log = console.log) {
         if (!w?.id || !w.start) continue
         const hid = linked.get(w.id)
         if (hid) {
+          if (conflicted.has(hid)) continue
           const m = mapping[hid]
           if (!m.oh) { m.oh = hashW(w); continue }                  // linked before two-way: start tracking
           if (hashW(w) === m.oh) continue
-          const body = await ogWorkoutToHevy(w, S, resolver)
-          if (!body) { m.oh = hashW(w); continue }
-          const res = await write('PUT', `/v1/workouts/${hid}`, body)
+          resolver.previewNew.clear()
+          if (!(await ogWorkoutToHevy(w, S, resolver, { preview: true }))) { m.oh = hashW(w); continue }
+          let pid = `cw:${hid}`
+          if (!sendAnyway.has(hid)) {                               // edited in openGym only
+            pid = `uw:${hid}`
+            const c = ask(pid, { kind: 'uw', auto: 's', sig: hashW(w), title: `${w.d} ${w.name}`, from: m.from, lines: [...diffW(S, m.oh, hashW(w)), ...creates()] })
+            if (c === 'k') { m.oh = hashW(w); afterSave.push(pid); continue }
+            if (c !== 's') continue
+          }
+          const res = await write('PUT', `/v1/workouts/${hid}`, await ogWorkoutToHevy(w, S, resolver))
           if (opt.dry) continue
           const u = first(res?.workout ?? res)?.updated_at || (await hevy('GET', `/v1/workouts/${hid}`, key))?.updated_at || new Date().toISOString()
-          mapping[hid] = st.mapping[hid] = { og: w.id, u, oh: hashW(w) }
-          store.write(st)
+          mapping[hid] = st.mapping[hid] = { ...m, og: w.id, u, oh: hashW(w) }
+          delete st.heldHevy[hid]
+          done(pid)
           toHevy.pushedUpdates.push(`${w.d} ${w.name}`)
           continue
         }
         // Not in Hevy yet: only workouts from PUSH_SINCE on, finished, with sets done.
         if (new Date(w.start).toISOString() < st.pushSince) continue
         if (!(w.end > w.start)) continue
-        const body = await ogWorkoutToHevy(w, S, resolver)
-        if (!body) continue
-        const res = await write('POST', '/v1/workouts', body)
+        const pid = `nw:${w.id}`
+        if (st.skipped[pid] === hashW(w)) continue
+        resolver.previewNew.clear()
+        if (!(await ogWorkoutToHevy(w, S, resolver, { preview: true }))) continue
+        const c = ask(pid, { kind: 'nw', auto: 's', sig: hashW(w), title: `${w.d} ${w.name}`, from: 'og',
+          lines: [...(w.entries || []).filter(e => (e.sets || []).some(s => s.done !== false))
+            .map(e => `${exName(S, e.id)}: ${e.sets.filter(s => s.done !== false).map(s => fmtSet([s.w, s.r, s.sec, s.min, s.speed])).join(', ')}`), ...creates()] })
+        if (c === 'n') { st.skipped[pid] = hashW(w); done(pid); continue }
+        if (c !== 's') continue
+        const res = await write('POST', '/v1/workouts', await ogWorkoutToHevy(w, S, resolver))
         if (opt.dry) continue
         const made = first(res?.workout ?? res)
         if (!made?.id) throw new HevyError(`Hevy did not return the new workout "${w.name}"`)
-        mapping[made.id] = st.mapping[made.id] = { og: w.id, u: made.updated_at || new Date().toISOString(), oh: hashW(w) }
-        store.write(st)
+        mapping[made.id] = st.mapping[made.id] = { og: w.id, u: made.updated_at || new Date().toISOString(), oh: hashW(w), from: 'og' }
+        done(pid)
         toHevy.pushed.push(`${w.d} ${w.name}`)
       }
       // Linked workouts deleted in openGym: Hevy can't delete, so say so once.
@@ -578,13 +851,19 @@ export async function runSync(store, env, log = console.log) {
       if (r.status === 409) { log(`openGym changed during the sync (attempt ${attempt}), retrying`); await sleep(500 * attempt); continue }
       if (r.status !== 200) throw new OpenGymError(`openGym PUT /api/data → HTTP ${r.status}: ${r.text.slice(0, 200)}`)
     }
+    for (const pid of afterSave) { if (pid.startsWith('held:')) delete st.heldHevy[pid.slice(5)]; else done(pid) }
+    // Questions no longer needed (the item went back to how it was, or is gone): drop them.
+    if (opt.push) for (const pid of Object.keys(st.pending)) if (!seen.has(pid)) { if (st.pending[pid].msg) stale.push(st.pending[pid].msg); done(pid) }
     st.mapping = mapping
     st.rmap = rmap
+    st.v = STATE_VERSION
     st.lastSince = new Date(Date.parse(runStarted) - 10 * 60000).toISOString()
     st.lastRun = runStarted
     Object.assign(R, { pushed: toHevy.pushed, pushedUpdates: toHevy.pushedUpdates, notes: [...toHevy.notes, ...R.notes], hevyEvents: events.length })
     R.routines.pushed = toHevy.routines
     R.dryRun = [...dryRun]
+    R.waiting = Object.values(st.pending).filter(p => !st.answers[p.k]).length
+    R.stale = stale
     R.changed = ogDirty || toHevy.pushed.length + toHevy.pushedUpdates.length + toHevy.routines > 0
     st.lastReport = R
     store.write(st)

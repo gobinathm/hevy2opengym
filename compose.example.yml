@@ -18,13 +18,14 @@ services:
       SYNC_DELETES: "true"           # deleted in Hevy → removed from openGym
       PLAN_DATED_ROUTINES: "true"    # "Push Dec 16" in Hevy → on Dec 16 in openGym's plan
       # Roll out in steps: PUSH_TO_HEVY "false" → check openGym → "true" with DRY_RUN "true"
-      # → read the log → DRY_RUN "false". Hevy's API can't delete, so a wrong write stays.
+      # → answer the questions, read the log → DRY_RUN "false". Hevy's API can't delete.
       PUSH_TO_HEVY: "false"          # "false" = one-way (Hevy → openGym only)
-      DRY_RUN: "true"                # log every Hevy POST/PUT in full instead of sending it
+      HEVY_WRITES: "ask"             # every write to Hevy waits for your answer (Telegram buttons or `pending`/`answer`)
+      DRY_RUN: "true"                # log every Hevy POST/PUT in full instead of sending it, even when answered Send
       # PUSH_SINCE: "2026-12-01T00:00:00Z"     # also copy openGym workouts from this date to Hevy
       #                                        # (default: only ones logged after the first run with push on)
       # BACKFILL_SINCE: "2026-01-01T00:00:00Z" # ignore older Hevy workouts
-      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}   # reports + questions with buttons; a bot only this sync reads
       TELEGRAM_CHAT_ID: ${TELEGRAM_CHAT_ID:-}
     volumes:
       - ./hevy2opengym-data:/data    # owned by uid 1000; holds the openGym token and sync state
