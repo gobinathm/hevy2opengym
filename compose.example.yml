@@ -5,7 +5,7 @@ services:
   hevy2opengym:
     container_name: hevy2opengym
     # og-<tag> must match the openGym version your API runs (its exercise ids and importer).
-    image: ghcr.io/gobinathm/hevy2opengym:og-v1.4.3
+    image: ghcr.io/gobinathm/hevy2opengym:og-v1.4.7
     restart: unless-stopped
     depends_on:
       - opengym-api

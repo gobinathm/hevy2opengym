@@ -382,6 +382,7 @@ function setBySet(cfg, he, unit) {
   const wl = kg.map(w => (w > 0 ? Math.round((unit === 'lb' ? w / LB : w) * 100) / 100 : 0))
   if (wl.some(w => w > 0)) cfg.pyramidWeight = wl
   cfg.sets = work.length
+  delete cfg.repsMin; delete cfg.prog            // a pyramid is never progressed
 }
 // parseHevyRoutines, then set by set. Also returns the plain parse, to tell an untouched old
 // import (which can be upgraded in place) from a routine edited in openGym.

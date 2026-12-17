@@ -4,7 +4,7 @@
 #   then test/two-way.test.mjs. Needs node 22+, npm, git, curl, openssl.
 #
 #   test/run-e2e.sh                 # OPENGYM_REF defaults to the Dockerfile's
-#   OPENGYM_REF=v1.4.3 test/run-e2e.sh
+#   OPENGYM_REF=v1.4.7 test/run-e2e.sh
 set -euo pipefail
 cd "$(dirname "$0")/.."
 REF=${OPENGYM_REF:-$(sed -n 's/^ARG OPENGYM_REF=//p' Dockerfile)}

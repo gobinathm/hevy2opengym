@@ -2,7 +2,7 @@
 # Stage 1 bundles openGym's own Hevy importer from the release you run (OPENGYM_REF),
 # so exercise matching is exactly what the app's "Import from Hevy" does.
 FROM node:22-alpine AS build
-ARG OPENGYM_REF=v1.4.3
+ARG OPENGYM_REF=v1.4.7
 RUN apk add --no-cache git
 WORKDIR /build
 RUN git clone --depth 1 --branch ${OPENGYM_REF} https://github.com/DuarteSantos8/openGym.git og

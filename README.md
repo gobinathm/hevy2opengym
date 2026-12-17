@@ -16,7 +16,7 @@ Unofficial: not made by or affiliated with Hevy or openGym. Hevy's API needs Hev
 | Body weight | — | — |
 
 - **Changed in both apps since the last sync:** you choose, see [Writes to Hevy ask first](#writes-to-hevy-ask-first). Nothing changes on either side until you do.
-- **openGym's own settings stay:** when Hevy updates a routine, only what Hevy owns is replaced (exercises, sets, reps, weights, notes). openGym's rest times, progression rule, tempo, backups, warm-up ramp and the like are kept.
+- **openGym's own settings stay:** when Hevy updates a routine, only what Hevy has is replaced (exercises, sets, reps, weights, notes, and the rest time and rep range when Hevy sets them). openGym's tempo, backups, progression rule, warm-up ramp and the like are kept, and so is its rest time when Hevy has none.
 - **No echoes:** what the sync writes to one app is not copied back on the next run. A workout keeps the same id in openGym however many times it's edited, in either app.
 - **Exercises:** Hevy → openGym uses openGym's own Hevy importer, bundled from `OPENGYM_REF`. openGym → Hevy uses the same id table in reverse. An exercise Hevy doesn't have (a catalogue exercise without a Hevy match, or your own) is created once as a Hevy custom exercise and reused after that. It is typed from how you logged it: weight & reps, duration, or distance & duration.
 - **Sets:** warm-up, normal and failure set types carry over, and so do RPE (rounded to Hevy's 6–10 steps), rep ranges (double progression), rest times and supersets in routines. Sets you didn't tick as done in openGym aren't sent.
@@ -167,7 +167,7 @@ If a message fails to send, the log shows `telegram: HTTP <code>` and the sync c
 
 ## Tested
 
-Run against an openGym **v1.4.3** API server and a mock Hevy API that checks request bodies like Hevy does. All steps pass (`node test/two-way.test.mjs`; setup in its header). The mock follows Hevy's published OpenAPI spec, including the numeric id that creating a custom exercise returns:
+Run against an openGym **v1.4.7** API server and a mock Hevy API that checks request bodies like Hevy does. All steps pass (`node test/two-way.test.mjs`; setup in its header). The mock follows Hevy's published OpenAPI spec, including the numeric id that creating a custom exercise returns:
 
 - First sync: Hevy → openGym, and an openGym routine created in Hevy (with a custom exercise made for one Hevy lacks).
 - Old openGym history is not pushed.
@@ -189,7 +189,7 @@ Run against an openGym **v1.4.3** API server and a mock Hevy API that checks req
 
 ```bash
 test/run-e2e.sh                  # openGym at the Dockerfile's tag + mock Hevy, all steps
-OPENGYM_REF=v1.4.4 test/run-e2e.sh
+OPENGYM_REF=v1.4.8 test/run-e2e.sh
 ```
 
 ## Credits
