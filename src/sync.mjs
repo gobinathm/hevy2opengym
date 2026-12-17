@@ -156,7 +156,7 @@ export function answerQuestion(st, key, choice) {
 // ---------------------------------------------------------- what changed --
 const exName = (S, id) => (S.customEx || []).find(c => c?.id === id)?.n || EXIDX[id]?.n || id
 const num = v => (v == null ? '' : String(Math.round(v * 100) / 100))
-const fmtSet = s => (s[3] != null || s[4] != null ? `${num(s[3])}min${s[4] ? '@' + num(s[4]) : ''}` : s[2] != null ? `${num(s[2])}s${s[0] ? '×' + num(s[0]) : ''}` : `${num(s[0]) || 'bw'}×${num(s[1])}`)
+const fmtSet = s => (s[3] != null || s[4] != null ? `${num(s[3])}min${s[4] ? '@' + num(s[4]) : ''}` : s[2] != null ? `${num(s[2])}s${s[0] ? '×' + num(s[0]) : ''}` : `${+s[0] ? num(s[0]) : 'BW'}×${num(s[1])}`)
 const more = (lines, max = 6) => (lines.length > max ? [...lines.slice(0, max), `…and ${lines.length - max} more`] : lines)
 function diffList(S, A, B, fmt) {
   const out = []
@@ -183,8 +183,8 @@ export function diffW(S, a, b) {
 export function diffR(S, a, b) {
   const A = JSON.parse(a), B = JSON.parse(b), out = []
   if (A[0] !== B[0]) out.push(`name: ${A[0]} → ${B[0]}`)
-  const fmt = e => (e[10] ? e[10].map((r, i) => `${num(e[11]?.[i]) || '–'}×${r}`).join(', ')
-    : e[4] === 'time' ? `${e[1]}×${num(e[5])}s` : e[6] != null ? `${e[1]}×${num(e[6])}min` : `${e[1]}×${e[2]} @ ${num(e[3]) || 'bw'}`) + (e[8] ? ' (note)' : '')
+  const fmt = e => (e[10] ? e[10].map((r, i) => `${+e[11]?.[i] ? num(e[11][i]) : 'BW'}×${r}`).join(', ')
+    : e[4] === 'time' ? `${e[1]}×${num(e[5])}s` : e[6] != null ? `${e[1]}×${num(e[6])}min` : `${e[1]}×${e[2]} @ ${+e[3] ? num(e[3]) : 'BW'}`) + (e[8] ? ' (note)' : '')
   out.push(...diffList(S, A[1], B[1], fmt))
   return more(out.length ? out : ['superset grouping'])
 }
