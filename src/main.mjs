@@ -14,7 +14,8 @@
 // straight away. Unanswered questions are asked again once a day; nothing is sent meanwhile.
 import fs from 'node:fs'
 import path from 'node:path'
-import { loadConfig } from './config.mjs'
+import { loadConfig, saveSettings, fromEnv, setupComplete, WRITE_KEYS, SECRET_KEYS } from './config.mjs'
+import { startWeb } from './web/server.mjs'
 import { runSync, openGym, checkHevy, answerQuestion, questionText, CHOICES } from './sync.mjs'
 
 // Read fresh on every access, so settings saved from the web site apply without a restart.
@@ -169,6 +170,91 @@ async function syncOnce() {
   })
 }
 
+// An answer from the command line or the web site; the Telegram message shows it too. Call with the lock held.
+async function recordAnswer(key, choice, via) {
+  const st = store.read()
+  const p = answerQuestion(st, key, choice)
+  store.write(st)
+  if (p.msg) await tg('editMessageText', { chat_id: env.TELEGRAM_CHAT_ID, message_id: p.msg, text: `${questionText(p)}\n\n→ ${p.label} (${via})` })
+  return p
+}
+
+// ---------------------------------------------------------------- web site --
+const sleep = ms => new Promise(r => setTimeout(r, ms))
+const BUSY = 'a sync is running, try again in a minute'
+let kick = () => {}                                // set by `run`: sync now instead of at the next tick
+async function waitLock(fn) {                      // the site waits up to 10 s for a running sync
+  for (let t = 0; t <= 10000; t += 500) {
+    const r = await withLock(fn)
+    if (!r?.skipped) return r
+    await sleep(500)
+  }
+  throw new Error(BUSY)
+}
+const EDITABLE = ['SYNC_ROUTINES', 'PLAN_DATED_ROUTINES', 'SYNC_DELETES', 'SYNC_INTERVAL_MINUTES', ...WRITE_KEYS, 'TELEGRAM_CHAT_ID', 'HEVY_API_KEY', 'TELEGRAM_BOT_TOKEN']
+const afterSetup = () => { if (setupComplete(loadConfig(), store.read())) kick() }
+const notFromEnv = key => { if (fromEnv(key)) throw new Error(`${key} is set in the container environment; change it there`) }
+
+const webActions = {
+  async syncNow() {
+    for (let t = 0; t <= 10000; t += 500) {
+      const r = await syncOnce()
+      if (!r?.skipped) return r
+      await sleep(500)
+    }
+    throw new Error(BUSY)
+  },
+  async answer(key, choice) {
+    const p = await waitLock(() => recordAnswer(key, choice, 'from the web site'))
+    await webActions.syncNow()
+    return p
+  },
+  async setHevyKey(key) {
+    notFromEnv('HEVY_API_KEY')
+    key = key.trim()
+    if (!key) throw new Error('Paste your Hevy API key (hevy.com → Settings → Developer)')
+    await checkHevy(key, () => {})
+    saveSettings({ HEVY_API_KEY: key })
+    afterSetup()
+  },
+  async pair(url, code) {
+    url = url.trim().replace(/\/+$/, '')
+    if (url && url !== env.OPENGYM_URL) { notFromEnv('OPENGYM_URL'); saveSettings({ OPENGYM_URL: url }) }
+    if (!code.trim()) throw new Error('Enter the pairing code from openGym (Settings → Account → Pair the mobile app)')
+    const r = await openGym(env.OPENGYM_URL, () => '').redeem(code.trim().toUpperCase())
+    await waitLock(() => { const st = store.read(); st.token = r.token; st.lastError = null; store.write(st) })
+    afterSetup()
+    return { name: r.user?.name }
+  },
+  async setTelegram(token, chat) {
+    token = token.trim() || env.TELEGRAM_BOT_TOKEN || ''
+    chat = chat.trim() || env.TELEGRAM_CHAT_ID || ''
+    if (!token || !chat) throw new Error('Enter the bot token and your chat id')
+    const res = await fetch(`${env.TELEGRAM_API_URL || 'https://api.telegram.org'}/bot${token}/sendMessage`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ chat_id: chat, text: '✅ hevy2opengym is connected. Questions about Hevy writes will come here.' }),
+    }).catch(() => null)
+    const j = await res?.json().catch(() => null)
+    if (!j?.ok) throw new Error(`Telegram said no${j?.description ? ': ' + j.description : ''}`)
+    const patch = {}
+    if (!fromEnv('TELEGRAM_BOT_TOKEN')) patch.TELEGRAM_BOT_TOKEN = token
+    if (!fromEnv('TELEGRAM_CHAT_ID')) patch.TELEGRAM_CHAT_ID = chat
+    saveSettings(patch)
+  },
+  saveSettings(body, { locked }) {
+    const patch = {}
+    for (const k of EDITABLE) {
+      if (!(k in body) || fromEnv(k)) continue
+      if (SECRET_KEYS.includes(k) && !String(body[k]).trim()) continue      // empty = keep
+      patch[k] = String(body[k]).trim()
+    }
+    const bad = locked ? WRITE_KEYS.filter(k => k in patch) : []
+    if (bad.length) return { refused: `Set WEB_PASSWORD to change ${bad.join(', ')} here, or set them in compose.` }
+    saveSettings(patch)
+    return {}
+  },
+}
+
 // --------------------------------------------------------------------- CLI --
 const [cmd = 'run', arg] = process.argv.slice(2)
 
@@ -199,13 +285,7 @@ if (cmd === 'pair') {
 } else if (cmd === 'answer') {
   const choice = process.argv[4]
   if (!arg || !choice) { console.error('usage: answer KEY CHOICE   (see: pending)'); process.exit(2) }
-  const r = await withLock(async () => {
-    const st = store.read()
-    const p = answerQuestion(st, arg, choice)
-    store.write(st)
-    if (p.msg) await tg('editMessageText', { chat_id: env.TELEGRAM_CHAT_ID, message_id: p.msg, text: `${questionText(p)}\n\n→ ${p.label} (from the command line)` })
-    return p
-  }).catch(e => ({ error: e.message }))
+  const r = await withLock(() => recordAnswer(arg, choice, 'from the command line')).catch(e => ({ error: e.message }))
   if (r.skipped) { console.error('a sync is running; try again in a minute'); process.exit(1) }
   if (r.error) { console.error(r.error); process.exit(1) }
   console.log(`Recorded: ${r.label}. It happens at the next sync (now: node src/main.mjs sync).`)
@@ -221,16 +301,19 @@ if (cmd === 'pair') {
   fs.rmSync(lockFile, { force: true })            // a fresh container holds no lock
   let timer
   const tick = async () => {
-    if (!store.read().token) log('not paired yet: docker exec hevy2opengym node src/main.mjs pair CODE')
+    if (!setupComplete(loadConfig(), store.read())) log(env.WEB_UI === 'true' ? `not set up yet: open the web site (port ${env.WEB_PORT}) or run pair CODE` : 'not set up yet: set HEVY_API_KEY, then docker exec hevy2opengym node src/main.mjs pair CODE')
     else await syncOnce()
     timer = setTimeout(tick, every())
   }
   // Telegram taps between syncs: picked up every 20 s, and a sync runs right away to act on them.
-  const poll = tgOn() ? setInterval(async () => {
+  const poll = setInterval(async () => {
+    if (!tgOn()) return                          // Telegram may be set up later on the web site
     const n = await withLock(collectAnswers)
     if (typeof n === 'number' && n > 0) { clearTimeout(timer); tick() }
-  }, 20000) : null
-  for (const sig of ['SIGTERM', 'SIGINT']) process.on(sig, () => { clearTimeout(timer); clearInterval(poll); process.exit(0) })
+  }, 20000)
+  kick = () => { clearTimeout(timer); tick() }
+  const web = env.WEB_UI === 'true' ? startWeb({ cfg: loadConfig, store, actions: webActions, log }) : null
+  for (const sig of ['SIGTERM', 'SIGINT']) process.on(sig, () => { clearTimeout(timer); clearInterval(poll); web?.close(); process.exit(0) })
   tick()
 } else {
   console.error('commands: run | sync | pair CODE | status | check | pending | answer KEY CHOICE'); process.exit(2)
