@@ -27,6 +27,14 @@ services:
       # BACKFILL_SINCE: "2026-01-01T00:00:00Z" # ignore older Hevy workouts
       TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}   # reports + questions with buttons; a bot only this sync reads
       TELEGRAM_CHAT_ID: ${TELEGRAM_CHAT_ID:-}
+      # Web site (optional): status, questions, setup and settings. Anything set in this
+      # environment wins over the site and shows there as read-only.
+      # WEB_UI: "true"
+      # WEB_PORT: "8080"
+      # WEB_PASSWORD: ${H2O_WEB_PASSWORD:-}   # without it, the three settings that write to Hevy are read-only on the site
     volumes:
       - ./hevy2opengym-data:/data    # owned by uid 1000; holds the openGym token and sync state
-    # No ports: it only calls out (Hevy, Telegram) and to openGym's API on the same network.
+    # No ports needed: it only calls out (Hevy, Telegram) and to openGym's API on the same network.
+    # With WEB_UI on, publish the site:
+    # ports:
+    #   - "8080:8080"

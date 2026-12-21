@@ -58,11 +58,14 @@ A workout logged in openGym reaches Hevy. Anything that copies Hevy workouts onw
 | `Dockerfile` | Stage 1 clones openGym at `OPENGYM_REF` and bundles its importer and exercise catalogue with esbuild; stage 2 is the sync |
 | `entry.js`, `package.json` | What gets bundled |
 | `src/main.mjs` | Schedule loop, CLI (`sync`, `pair`, `status`, `check`, `pending`, `answer`), Telegram messages and buttons |
+| `src/config.mjs` | Settings: defaults, then `/data/settings.json` from the site, then the environment |
+| `src/web/` | The optional web site: server, sign-in, pages, demo data, Tailwind input (`site.css`) |
 | `src/sync.mjs` | Both directions, questions before Hevy writes, exercise mapping, set-by-set routines, dated routines |
 | `compose.example.yml` | Example service next to openGym's API |
 | `.github/workflows/image.yml` | Tests on every push and pull request; publishes the image from `main` and `v*` tags |
 | `test/run-e2e.sh` | Runs the whole end-to-end test locally or in CI |
 | `test/mock-hevy.mjs`, `test/two-way.test.mjs` | Fake Hevy API and the end-to-end test |
+| `test/web.test.mjs`, `test/config.test.mjs` | The web site against the same servers, and settings precedence |
 
 ## Setup
 
@@ -88,6 +91,20 @@ Images are published to `ghcr.io/gobinathm/hevy2opengym` for amd64 and arm64. Pi
 
    Older openGym workouts are **not** copied to Hevy unless you set `PUSH_SINCE`.
 
+## Web site (optional)
+
+Set `WEB_UI=true` and publish the port (`8080`, or `WEB_PORT`). The site shows the last syncs, every linked workout and routine and where it came from, the exercises sent to Hevy (and the ones this sync created there), the sync history, and the open questions with the same buttons as Telegram. A **Sync now** button runs a sync straight away.
+
+If the container has no Hevy key or isn't paired yet, the site opens on **Setup**: paste the Hevy API key (checked with read-only requests before it is saved), the openGym address and a pairing code, optionally a Telegram bot, and what to sync. Values from the site are saved in `/data/settings.json`; anything set in the container's environment wins and shows as read-only. Environment variables and `pair CODE` work as before.
+
+- `WEB_PASSWORD` adds a sign-in. Without it, anyone who can reach the site can use it, **except** the three settings that let the sync write to Hevy (`PUSH_TO_HEVY`, `HEVY_WRITES`, `DRY_RUN`): those stay read-only until you set a password, or are set in compose.
+- The site speaks plain HTTP. Put it behind your reverse proxy for HTTPS; the sign-in cookie is marked `Secure` when the proxy sends `X-Forwarded-Proto: https`.
+- `DEMO=true` (with `WEB_UI=true`) runs the site on made-up data, for a public demo: no sync, nothing sent to Hevy, openGym or Telegram, nothing saved.
+
+```bash
+docker run --rm -e WEB_UI=true -e DEMO=true -p 8080:8080 ghcr.io/gobinathm/hevy2opengym:latest
+```
+
 ## Dated routines → openGym's plan
 
 Put a date in a Hevy routine's title and the sync puts that routine on that day in openGym's plan (the calendar on the **Plan** tab). The date can be anywhere in the title, in any of these forms:
@@ -109,7 +126,7 @@ Reports list these as 📅 *Planned in openGym*. Set `PLAN_DATED_ROUTINES=false`
 
 ## Settings
 
-All settings are environment variables. Put secrets in the `.env` file next to your compose file, never in git.
+All settings are environment variables (or, for most of them, the web site's Settings page; the environment wins). Put secrets in the `.env` file next to your compose file, never in git.
 
 | Variable | Default | What it does |
 |---|---|---|
@@ -127,6 +144,10 @@ All settings are environment variables. Put secrets in the `.env` file next to y
 | `BACKFILL_SINCE` | (all) | Ignore Hevy workouts older than this (ISO time) |
 | `TELEGRAM_BOT_TOKEN` | (off) | Telegram bot token, for reports and questions. See below |
 | `TELEGRAM_CHAT_ID` | (off) | Chat the bot reports to |
+| `WEB_UI` | `false` | `true` = serve the web site |
+| `WEB_PORT` | `8080` | The site's port inside the container |
+| `WEB_PASSWORD` | (none) | Sign-in for the site. Needed to change the write settings there |
+| `DEMO` | `false` | With `WEB_UI`: the site on made-up data only |
 
 `compose.example.yml` starts with `PUSH_TO_HEVY=false` and `DRY_RUN=true`, for the rollout in Setup.
 
@@ -183,6 +204,7 @@ Run against an openGym **v1.4.7** API server and a mock Hevy API that checks req
 - Questions (`HEVY_WRITES=ask`): a new openGym workout and routine are asked about and nothing is written; the question stays the same on the next run; **Send** sends once and **Don't send** isn't asked again; a Hevy routine edited in openGym is asked about and **Keep in openGym only** writes nothing; changing only openGym's own settings (rest, tempo) asks nothing; edited on both sides, neither app changes until answered, and **Use Hevy's** keeps openGym's rest and tempo; a workout edited on both sides is held across runs and **Use openGym's** sends it once.
 - A Hevy routine with a different weight and reps per set (and a rep range) arrives as an openGym pyramid.
 - Upgrading old sync state: no questions, nothing sent, and an untouched flattened routine is upgraded to set by set.
+- The web site (`test/web.test.mjs`): off unless `WEB_UI`; sign-in, `Secure` behind HTTPS, form tokens, no secret in any page or log; every page; names are escaped; answering a question sends once; setup from an empty container ends in a sync without a restart; the write settings are refused on a site without a password and an environment value always wins; `DEMO` connects to nothing and writes nothing.
 - Telegram, through the container's own `sync` command against a fake Telegram API: the question arrives with buttons, a tap from another chat does nothing, a tap from your chat sends the workout once and the message shows the answer.
 
 ## Development
@@ -194,7 +216,7 @@ OPENGYM_REF=v1.4.8 test/run-e2e.sh
 
 ## Credits
 
-The idea comes from [hevy2garmin](https://github.com/drkostas/hevy2garmin) by drkostas, which syncs Hevy workouts to Garmin Connect. Seeing Hevy data flow into Garmin on its own is what started hevy2opengym. This project borrows its approach of a small container that syncs on a schedule, and points it at openGym, in both directions.
+The idea comes from [hevy2garmin](https://github.com/drkostas/hevy2garmin) by drkostas, which syncs Hevy workouts to Garmin Connect. Seeing Hevy data flow into Garmin on its own is what started hevy2opengym. This project borrows its approach of a small container that syncs on a schedule, and the layout of its web pages (dashboard, workouts, routines, mappings, history, settings, setup), and points it at openGym, in both directions.
 
 Exercise matching from Hevy to openGym uses openGym's own Hevy importer, from [openGym](https://github.com/DuarteSantos8/openGym) by DuarteSantos8.
 
