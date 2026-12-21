@@ -142,6 +142,33 @@ const waitFor = async (fn, ms = 8000) => { for (let t = 0; t < ms; t += 200) { i
   await s.stop()
 }
 
+// --- Task 6: demo mode -------------------------------------------------------------------------
+{ // demo makes no network calls and writes nothing
+  let hits = 0
+  const trap = net.createServer(c => { hits++; c.destroy() }).listen(4996)
+  const dead = 'http://127.0.0.1:4996'
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'h2o-demo-'))
+  const s = await site({ DEMO: 'true', HEVY_API_KEY: null, OPENGYM_URL: dead, HEVY_API_URL: dead, TELEGRAM_API_URL: dead,
+    TELEGRAM_BOT_TOKEN: 'x', TELEGRAM_CHAT_ID: '1' }, dir)
+  for (const u of ['/', '/workouts', '/routines', '/questions', '/exercises', '/history', '/settings', '/setup']) {
+    const r = await s.get(u)
+    assert.equal(r.status, 200, `demo ${u}`)
+    assert.match(r.text, /Demo: made-up data/)
+  }
+  assert.match((await s.get('/workouts')).text, /<td>/, 'demo has workouts')
+  const q = (await s.get('/questions')).text
+  const key = q.match(/action="\/questions\/(\w+)"/)[1]
+  const t = await s.csrf('/questions')
+  assert.equal((await s.post(`/questions/${key}`, { csrf: t, choice: 's' })).status, 303)
+  assert.equal((await s.post('/sync', { csrf: t })).status, 303)
+  assert.equal((await s.post('/setup/hevy', { csrf: t, HEVY_API_KEY: 'k' })).status, 303)
+  assert.equal((await s.post('/settings', { csrf: t, SYNC_DELETES: 'false' })).status, 303)
+  await sleep(500)
+  assert.equal(hits, 0, 'demo never connects to Hevy, openGym or Telegram')
+  assert.deepEqual(fs.readdirSync(dir), [], 'demo writes nothing')
+  await s.stop(); trap.close()
+}
+
 // Last: a second pairing on the same openGym profile starts from empty state.
 { // setup then sync without restart
   const fresh = fs.mkdtempSync(path.join(os.tmpdir(), 'h2o-setup-'))

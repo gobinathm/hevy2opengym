@@ -16,6 +16,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { loadConfig, saveSettings, fromEnv, setupComplete, WRITE_KEYS, SECRET_KEYS } from './config.mjs'
 import { startWeb } from './web/server.mjs'
+import { demoStore, demoActions } from './web/demo.mjs'
 import { runSync, openGym, checkHevy, answerQuestion, questionText, CHOICES } from './sync.mjs'
 
 // Read fresh on every access, so settings saved from the web site apply without a restart.
@@ -295,6 +296,13 @@ if (cmd === 'pair') {
     paired: !!st.token, lastRun: st.lastRun || null, lastError: st.lastError || null,
     linkedWorkouts: Object.keys(st.mapping || {}).length, openQuestions: Object.keys(st.pending || {}).length, lastReport: st.lastReport || null,
   }, null, 2))
+} else if (cmd === 'run' && /^(1|true|yes|on)$/i.test(env.DEMO || '')) {
+  // Public demo: the site on made-up data. No sync loop, no Telegram, nothing on disk.
+  const overrides = {}
+  const store = demoStore()
+  const cfg = () => ({ ...loadConfig(), HEVY_API_KEY: 'demo', TELEGRAM_BOT_TOKEN: '', TELEGRAM_CHAT_ID: '', WEB_PASSWORD: '', ...overrides })
+  const web = startWeb({ cfg, store, actions: demoActions(store, overrides), demo: true, log })
+  for (const sig of ['SIGTERM', 'SIGINT']) process.on(sig, () => { web.close(); process.exit(0) })
 } else if (cmd === 'run') {
   const every = () => Math.max(5, Number(env.SYNC_INTERVAL_MINUTES) || 30) * 60000
   log(`hevy2opengym: syncing every ${every() / 60000} min, openGym at ${env.OPENGYM_URL}`)
