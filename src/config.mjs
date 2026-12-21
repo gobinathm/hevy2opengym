@@ -18,7 +18,8 @@ function saved(processEnv) {
 
 export function loadConfig(processEnv = process.env) {
   const { DATA_DIR, ...rest } = saved(processEnv)        // the data folder can't move itself
-  return { ...DEFAULTS, ...rest, ...processEnv, DATA_DIR: dataDir(processEnv) }
+  const set = Object.fromEntries(Object.entries(processEnv).filter(([, v]) => v != null && v !== ''))   // compose's ${X:-} is "": not set
+  return { ...DEFAULTS, ...rest, ...set, DATA_DIR: dataDir(processEnv) }
 }
 
 export const fromEnv = (key, processEnv = process.env) => processEnv[key] != null && processEnv[key] !== ''

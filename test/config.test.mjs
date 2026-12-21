@@ -37,3 +37,9 @@ test('setupComplete', () => {
   assert.equal(setupComplete({ HEVY_API_KEY: 'k' }, { token: 't' }), true)
   assert.equal(setupComplete({}, { token: 't' }), false)
 })
+
+test('empty env does not hide a saved value', () => {
+  const env = { DATA_DIR: dir(), TELEGRAM_BOT_TOKEN: '' }
+  saveSettings({ TELEGRAM_BOT_TOKEN: 't' }, env)
+  assert.equal(loadConfig(env).TELEGRAM_BOT_TOKEN, 't')
+})

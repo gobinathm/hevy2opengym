@@ -121,15 +121,17 @@ const syncForm = (ctx, back) => form('/settings', ctx.csrf, `<input type="hidden
   ${ctx.locked ? '<p class="hint">The three settings that write to Hevy can only be changed here when the site has a password (WEB_PASSWORD). Otherwise set them in compose.</p>' : ''}
   ${button('Save')}`, 'stack')
 
+const LOCKED_KEYS = '<p class="hint">Done. To change it here, set WEB_PASSWORD (or use environment variables and pair CODE).</p>'
+
 export function setup(ctx) {
   const { st, cfg, csrf } = ctx
   const done = setupComplete(cfg, st)
   const step = (n, title, ok, body) => card(`<h2 class="h2"><span class="step${ok ? ' step-ok' : ''}">${ok ? '✓' : n}</span> ${esc(title)}</h2>${body}`)
   return `${done ? card('<p>Set up. <a class="link" href="/">Go to the dashboard</a>.</p>', 'note') : card('<p>You can also set everything with environment variables and <code>node src/main.mjs pair CODE</code>; whatever the environment sets wins over this page.</p>', 'note')}
-  ${step(1, 'Hevy API key', !!cfg.HEVY_API_KEY, fromEnv('HEVY_API_KEY') ? '<p class="hint">Set by environment.</p>'
+  ${step(1, 'Hevy API key', !!cfg.HEVY_API_KEY, fromEnv('HEVY_API_KEY') ? '<p class="hint">Set by environment.</p>' : ctx.keysLocked ? LOCKED_KEYS
     : form('/setup/hevy', csrf, `<p class="muted">From hevy.com → Settings → Developer (Hevy Pro). Checked with read-only requests before it is saved.</p>
       <input class="inp" type="password" name="HEVY_API_KEY" autocomplete="off" placeholder="${cfg.HEVY_API_KEY ? 'set: paste a new one to replace it' : ''}">${button('Check and save')}`, 'stack'))}
-  ${step(2, 'openGym', !!st.token, form('/setup/opengym', csrf, `<p class="muted">In openGym: Settings → Account → Pair the mobile app. Paste the code here.</p>
+  ${step(2, 'openGym', !!st.token, ctx.keysLocked ? LOCKED_KEYS : form('/setup/opengym', csrf, `<p class="muted">In openGym: Settings → Account → Pair the mobile app. Paste the code here.</p>
       <label class="lbl"><span>openGym address</span><input class="inp" name="OPENGYM_URL" value="${esc(cfg.OPENGYM_URL)}"${fromEnv('OPENGYM_URL') ? ' disabled' : ''}></label>
       <label class="lbl"><span>Pairing code</span><input class="inp" name="code" autocomplete="off"></label>${button(st.token ? 'Pair again' : 'Pair')}`, 'stack'))}
   ${step(3, 'Telegram (optional)', !!(cfg.TELEGRAM_BOT_TOKEN && cfg.TELEGRAM_CHAT_ID), form('/setup/telegram', csrf, `<p class="muted">Questions about writes to Hevy come as messages with buttons. Use a bot no other program reads.</p>
@@ -142,7 +144,7 @@ export function setup(ctx) {
 export function settings(ctx) {
   const { cfg, csrf } = ctx
   return `${card(`<h2 class="h2">Sync</h2>${syncForm(ctx, 'settings')}`)}
-  ${card(`<h2 class="h2">Keys</h2>${form('/settings', csrf, `${secret(cfg, 'HEVY_API_KEY', 'Hevy API key')}${secret(cfg, 'TELEGRAM_BOT_TOKEN', 'Telegram bot token')}
+  ${card(`<h2 class="h2">Keys</h2>${form('/settings', csrf, `${ctx.keysLocked ? '<p class="hint">Hevy API key: set. Set WEB_PASSWORD to change it here.</p>' : secret(cfg, 'HEVY_API_KEY', 'Hevy API key')}${secret(cfg, 'TELEGRAM_BOT_TOKEN', 'Telegram bot token')}
     <label class="lbl"><span>Telegram chat id <code class="key">TELEGRAM_CHAT_ID</code></span><input class="inp" name="TELEGRAM_CHAT_ID" value="${esc(cfg.TELEGRAM_CHAT_ID || '')}"${fromEnv('TELEGRAM_CHAT_ID') ? ' disabled' : ''}></label>
     ${button('Save')}`, 'stack')}
     <p class="hint">openGym: ${esc(cfg.OPENGYM_URL)} · <a class="link" href="/setup">pair again</a></p>`)}`

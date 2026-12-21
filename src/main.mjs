@@ -308,10 +308,22 @@ if (cmd === 'pair') {
   log(`hevy2opengym: syncing every ${every() / 60000} min, openGym at ${env.OPENGYM_URL}`)
   fs.rmSync(lockFile, { force: true })            // a fresh container holds no lock
   let timer
+  // One timer chain. A kick or a Telegram tap during a sync runs one more sync right after it.
+  let ticking = false, again = false
   const tick = async () => {
-    if (!setupComplete(loadConfig(), store.read())) log(env.WEB_UI === 'true' ? `not set up yet: open the web site (port ${env.WEB_PORT}) or run pair CODE` : 'not set up yet: set HEVY_API_KEY, then docker exec hevy2opengym node src/main.mjs pair CODE')
-    else await syncOnce()
-    timer = setTimeout(tick, every())
+    if (ticking) { again = true; return }
+    ticking = true
+    clearTimeout(timer)
+    try {
+      do {
+        again = false
+        if (!setupComplete(loadConfig(), store.read())) log(env.WEB_UI === 'true' ? `not set up yet: open the web site (port ${env.WEB_PORT}) or run pair CODE` : 'not set up yet: set HEVY_API_KEY, then docker exec hevy2opengym node src/main.mjs pair CODE')
+        else await syncOnce()
+      } while (again)
+    } finally {
+      ticking = false
+      timer = setTimeout(tick, every())
+    }
   }
   // Telegram taps between syncs: picked up every 20 s, and a sync runs right away to act on them.
   const poll = setInterval(async () => {

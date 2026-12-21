@@ -132,6 +132,15 @@ const waitFor = async (fn, ms = 8000) => { for (let t = 0; t < ms; t += 200) { i
   assert.equal(saved.DRY_RUN, undefined); assert.equal(saved.SYNC_ROUTINES, undefined); assert.equal(saved.SYNC_DELETES, 'false')
   await s.stop()
 }
+{ // after setup, an open site cannot re-pair or change the Hevy key
+  const s = await site()
+  const t = await s.csrf('/settings')
+  assert.equal((await s.post('/setup/opengym', { csrf: t, OPENGYM_URL: 'http://evil.example', code: 'ABC' })).status, 403)
+  assert.equal((await s.post('/setup/hevy', { csrf: t, HEVY_API_KEY: 'other' })).status, 403)
+  assert.equal((await s.post('/settings', { csrf: t, HEVY_API_KEY: 'other' })).status, 403)
+  assert.ok(!fs.existsSync(path.join(s.dataDir, 'settings.json')) || !JSON.parse(fs.readFileSync(path.join(s.dataDir, 'settings.json'), 'utf8')).HEVY_API_KEY)
+  await s.stop()
+}
 { // write settings with a password
   const s = await site({ WEB_PASSWORD: 'pw2' })
   const t = (await s.get('/login')).text.match(/name="csrf" value="([^"]+)"/)[1]

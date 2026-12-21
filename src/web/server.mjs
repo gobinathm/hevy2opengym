@@ -2,7 +2,7 @@
 //   startWeb({ cfg, store, actions, demo }) → http.Server
 //   cfg()     current settings (src/config.mjs)
 //   store     { read(), write(st) } (in memory for the demo)
-//   actions   { syncNow, answer, pair, checkHevy, testTelegram, saveSettings } (src/main.mjs or src/web/demo.mjs)
+//   actions   { syncNow, answer, setHevyKey, pair, setTelegram, saveSettings } (src/main.mjs or src/web/demo.mjs)
 import http from 'node:http'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -70,7 +70,13 @@ export function startWeb({ cfg, store, actions, demo = false, log = () => {} }) 
         try { const r = await fn(); return flashTo(to, typeof okMsg === 'function' ? okMsg(r) : okMsg) } catch (e) { return flashTo(to, e.message) }
       }
 
-      // Setup and settings
+      // Setup and settings. Once set up, a site without a password can't re-pair openGym or swap the
+      // Hevy key: either would let someone else's workouts become (permanent) Hevy writes.
+      const keysLocked = !pw && !demo && setupComplete(c, st)
+      const KEYS_MSG = 'Set WEB_PASSWORD to re-pair openGym or change the Hevy key here, or do it with environment variables and pair CODE.'
+      if (keysLocked && req.method === 'POST' && (url.pathname === '/setup/hevy' || url.pathname === '/setup/opengym' || String(body.HEVY_API_KEY || '').trim() || body.OPENGYM_URL))
+        return send(403, frame('Not allowed', `<p>${esc(KEYS_MSG)}</p>`), cookieHeader)
+      ctx.keysLocked = keysLocked
       if (url.pathname === '/setup' && req.method === 'GET') return page('Setup', pages.setup(ctx))
       if (url.pathname === '/setup/hevy' && req.method === 'POST')
         return act(() => actions.setHevyKey(body.HEVY_API_KEY || ''), '/setup', 'Hevy API key works and is saved.')
