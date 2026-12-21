@@ -358,4 +358,20 @@ assert.ok(tgCalls.some(c => c.method === 'editMessageText' && c.body.text.endsWi
 assert.equal(store.read().tgOffset, 9)
 tgServer.close()
 
+// 18. Names, created exercises and history are kept in state for the web site.
+{
+  const st = store.read()
+  const ogNow = (await ogGet()).state
+  const [hid, link] = Object.entries(st.mapping).find(([, m]) => m.og === 'ogW5')
+  assert.equal(st.names?.w?.[hid]?.t, 'Telegram openGym', 'workout name kept by Hevy id')
+  assert.equal(st.names.w[hid].d, '2026-12-14')
+  for (const rid of Object.keys(st.rmap)) assert.ok(st.names.r?.[rid], `routine ${rid} has a name`)
+  assert.equal(st.names.r[Object.keys(st.rmap)[0]], ogNow.routines.find(r => r.hevyId === Object.keys(st.rmap)[0])?.name)
+  assert.ok(Object.values(st.createdEx || {}).some(t => /Band Single Leg Split Squat/i.test(t)), 'created exercise recorded')
+  assert.ok(st.history?.length >= 2, 'sync history kept')
+  assert.equal(st.history[0].ok, true)
+  assert.match(st.history[0].text, /^sync: /)
+  assert.ok(link)
+}
+
 console.log('\nALL TWO-WAY + DRY_RUN + PLAN + QUESTION TESTS PASSED')

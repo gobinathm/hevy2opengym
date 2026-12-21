@@ -290,6 +290,7 @@ function exerciseResolver(S, st, key, write, notes, dry) {
           st.templatesAt = 0     // next run re-reads the list and finds it by name (no second copy)
           throw new HevyError(`Hevy created exercise "${title}" but it is not in the template list yet; the next run will use it`)
         }
+        ;(st.createdEx ||= {})[ogId] = title
         notes.push(`created Hevy exercise "${title}"`)
       }
       st.exMap[ogId] = t.id
@@ -857,6 +858,16 @@ export async function runSync(store, env, log = console.log) {
     if (opt.push) for (const pid of Object.keys(st.pending)) if (!seen.has(pid)) { if (st.pending[pid].msg) stale.push(st.pending[pid].msg); done(pid) }
     st.mapping = mapping
     st.rmap = rmap
+    // Names for the web site (it never calls Hevy or openGym), keyed by Hevy id.
+    st.names = { w: {}, r: {} }
+    for (const [hid, m] of Object.entries(mapping)) {
+      const w = S.workouts.find(x => x?.id === m.og)
+      if (w) st.names.w[hid] = { t: w.name || '', d: w.d || '' }
+    }
+    for (const hid of Object.keys(rmap)) {
+      const r = S.routines.find(x => x?.hevyId === hid) || S.routines.find(x => x?.id === rmap[hid].og)
+      if (r) st.names.r[hid] = r.name || ''
+    }
     st.v = STATE_VERSION
     st.lastSince = new Date(Date.parse(runStarted) - 10 * 60000).toISOString()
     st.lastRun = runStarted

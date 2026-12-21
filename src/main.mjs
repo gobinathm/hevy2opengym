@@ -145,6 +145,14 @@ export function messageFor(report, err, st) {
   return `🏋️ Hevy ⇄ openGym\n${lines.join('\n')}`
 }
 
+// The last 100 sync results, newest first, for the web site History page.
+function addHistory(ok, text) {
+  if (ok) log(text)
+  const st = store.read()
+  st.history = [{ at: new Date().toISOString(), ok, text }, ...(st.history || [])].slice(0, 100)
+  store.write(st)
+}
+
 async function syncOnce() {
   return withLock(async () => {
     let report = null, err = null
@@ -155,8 +163,8 @@ async function syncOnce() {
     if (text) await telegram(text)
     if (!err) await sendQuestions(st, report)
     store.write(st)
-    if (err) { log('sync failed:', err); return { ok: false, error: err } }
-    log(`sync: from Hevy +${report.added.length} ~${report.updated.length} -${report.deleted.length} | to Hevy +${report.pushed.length} ~${report.pushedUpdates.length} | routines ${JSON.stringify(report.routines)}${report.waiting ? ` | waiting on ${report.waiting} answer(s)` : ''}${report.dryRun?.length ? ` | DRY_RUN held back ${report.dryRun.length} Hevy write(s)` : ''}${report.notes.length ? ' | ' + report.notes.join('; ') : ''}`)
+    if (err) { log('sync failed:', err); addHistory(false, err); return { ok: false, error: err } }
+    addHistory(true, `sync: from Hevy +${report.added.length} ~${report.updated.length} -${report.deleted.length} | to Hevy +${report.pushed.length} ~${report.pushedUpdates.length} | routines ${JSON.stringify(report.routines)}${report.waiting ? ` | waiting on ${report.waiting} answer(s)` : ''}${report.dryRun?.length ? ` | DRY_RUN held back ${report.dryRun.length} Hevy write(s)` : ''}${report.notes.length ? ' | ' + report.notes.join('; ') : ''}`)
     return { ok: true, ...report }
   })
 }
