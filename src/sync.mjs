@@ -114,8 +114,17 @@ export const hashW = w => JSON.stringify([w.name || '', w.d, w.start, w.end, w.n
 // Routines: only what Hevy owns counts. openGym's own settings (rest, progression, tempo,
 // backups, warm-up ramps, …) can change without it looking like an edit Hevy should get.
 export const OWNED_R = ['id', 'sets', 'reps', 'weight', 'mode', 'sec', 'min', 'speed', 'note', 'sg', 'pyramid', 'pyramidWeight']
-export const hashR = r => JSON.stringify([r.name || '', (r.ex || []).map(e => [e.id, e.sets ?? null, e.reps ?? null, e.weight ?? null,
-  e.mode || null, e.sec ?? null, e.min ?? null, e.speed ?? null, e.note || '', !!e.sg, e.pyramid || null, e.pyramidWeight || null])])
+// openGym copies a ladder (pyramid), without its weights, onto another entry of a routine that lists
+// an exercise twice (a warm-up entry, then the ladder). The sync never writes that, and a pyramid it
+// writes always has one target per set, so such a copy is openGym's rewrite, not your edit.
+const sameList = (a, b) => a.length === b.length && a.every((v, i) => v === b[i])
+export const copiedPyramid = (ex, i) => {
+  const e = ex[i]
+  return Array.isArray(e?.pyramid) && e.pyramid.length > 0 && !e.pyramidWeight?.length && (e.sets ?? null) !== e.pyramid.length
+    && ex.some((o, j) => j !== i && Array.isArray(o?.pyramid) && sameList(o.pyramid, e.pyramid))
+}
+export const hashR = r => JSON.stringify([r.name || '', (r.ex || []).map((e, i, ex) => [e.id, e.sets ?? null, e.reps ?? null, e.weight ?? null,
+  e.mode || null, e.sec ?? null, e.min ?? null, e.speed ?? null, e.note || '', !!e.sg, (!copiedPyramid(ex, i) && e.pyramid?.length && e.pyramid) || null, (e.pyramidWeight?.length && e.pyramidWeight) || null])])
 const ogTime = x => Number(x?._ts) || 0
 const hevyTime = x => Date.parse(x?.updated_at) || 0
 const STATE_VERSION = 2
@@ -644,7 +653,7 @@ export async function runSync(store, env, log = console.log) {
       }
       for (const hr of hevyRoutines) {
         const ogR = S.routines.find(x => x?.hevyId === hr.id)
-        const rec = rmap[hr.id]
+        let rec = rmap[hr.id]
         if (!ogR) {
           if (rec) {                                   // deleted in openGym
             if (!rec.gone) { rec.gone = true; R.notes.push(`routine "${hr.title}" was deleted in openGym; delete it in Hevy by hand`) }
@@ -658,6 +667,14 @@ export async function runSync(store, env, log = console.log) {
         const hevyChanged = rec.u !== hr.updated_at
         const ogChanged = !!rec.oh && hashR(ogR) !== rec.oh
         if (!ogChanged) {
+          // openGym's copied ladders on a Hevy routine: put the entries back as Hevy has them, once per Hevy version.
+          if (rec.fixed !== hr.updated_at && (ogR.ex || []).some((e, i, ex) => copiedPyramid(ex, i))) {
+            const ex = ogR.ex || []
+            for (const [i, e] of ex.entries()) if (copiedPyramid(ex, i)) { e.pyramid = []; delete e.pyramidRest }   // [] = no ladder; openGym keeps a field a write leaves out
+            ogR._ts = Date.now()
+            ogDirty = true
+            rmap[hr.id] = rec = { ...rec, fixed: hr.updated_at }
+          }
           const p = plainById.get(hr.id), q = richById.get(hr.id)
           // Hevy changed, or an untouched old (flattened) import: take Hevy's, set by set.
           const upgrade = !hevyChanged && p && q && hashR(p) === hashR(ogR) && hashR(q) !== hashR(ogR)

@@ -305,6 +305,29 @@ assert.equal(x.ex[0].sets, 3)
 assert.equal(x.ex[0].warmupSets, 1)
 assert.equal(r.waiting, 0)
 
+// 15b. The same exercise twice (a warm-up entry, then a ladder): openGym copies the ladder, without
+// its weights, onto the warm-up entry. That is openGym's rewrite, not an edit: no question, and the
+// warm-up is put back as Hevy has it, once.
+await hv({ addRoutine: { id: 'hr-D', title: 'Ladder Arms', exercises: [
+  { title: 'Bench Press (Barbell)', rest_seconds: 30, notes: 'warm-up', exercise_template_id: '79D0BB3A', superset_id: null, sets: [{ type: 'normal', weight_kg: 17.24, reps: 12 }] },
+  { title: 'Bench Press (Barbell)', rest_seconds: 90, notes: 'ladder', exercise_template_id: '79D0BB3A', superset_id: null,
+    sets: [{ type: 'normal', weight_kg: 20, reps: 20 }, { type: 'normal', weight_kg: 25, reps: 10 }, { type: 'normal', weight_kg: 20, reps: 20 }] }] } })
+r = await runAsk('15b. routine with a repeated exercise')
+await ogEdit(S => { const ro = S.routines.find(x => x.hevyId === 'hr-D'); ro.ex[0].pyramid = [...ro.ex[1].pyramid]; ro._ts = Date.now() })
+r = await runAsk('15c. openGym copied the ladder onto the warm-up')
+assert.equal(Object.keys(pend()).filter(k => k.endsWith('hr-D')).length, 0, 'openGym\'s copied ladder is not asked about')
+assert.ok(!(await ogRoutine('hr-D')).ex[0].pyramid?.length, 'the warm-up is put back as Hevy has it')
+assert.deepEqual((await ogRoutine('hr-D')).ex[1].pyramid, [20, 10, 20])
+assert.equal((await hevyRoutine('hr-D')).exercises.length, 2)
+await ogEdit(S => { const ro = S.routines.find(x => x.hevyId === 'hr-D'); ro.ex[0].pyramid = [...ro.ex[1].pyramid]; ro._ts = Date.now() })
+r = await runAsk('15d. openGym copies it again')
+assert.equal(Object.keys(pend()).filter(k => k.endsWith('hr-D')).length, 0, 'still not asked')
+assert.equal(r.routines.updated, 0, 'and not rewritten again (once per Hevy version)')
+await ogEdit(S => { const ro = S.routines.find(x => x.hevyId === 'hr-D'); ro.ex[1].pyramid = [20, 12, 20]; ro._ts = Date.now() })
+r = await runAsk('15e. a real edit of the ladder in openGym')
+assert.ok(pend()['ur:hr-D'], 'a real openGym edit is still asked about')
+answer('ur:hr-D', 'k'); r = await runAsk('15f. keep in openGym only')
+
 // 16. Upgrading a version-1 state: links start fresh (no questions, nothing sent), and an untouched
 // old flattened import is replaced by Hevy's set-by-set version.
 {
