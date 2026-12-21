@@ -14,9 +14,11 @@
 // straight away. Unanswered questions are asked again once a day; nothing is sent meanwhile.
 import fs from 'node:fs'
 import path from 'node:path'
+import { loadConfig } from './config.mjs'
 import { runSync, openGym, checkHevy, answerQuestion, questionText, CHOICES } from './sync.mjs'
 
-const env = { DATA_DIR: '/data', OPENGYM_URL: 'http://opengym-api:3000', SYNC_INTERVAL_MINUTES: '30', ...process.env }
+// Read fresh on every access, so settings saved from the web site apply without a restart.
+const env = new Proxy({}, { get: (_, k) => loadConfig()[k] })
 const stateFile = path.join(env.DATA_DIR, 'state.json')
 const lockFile = path.join(env.DATA_DIR, 'sync.lock')
 const log = (...a) => console.log(new Date().toISOString(), ...a)
@@ -147,7 +149,7 @@ async function syncOnce() {
   return withLock(async () => {
     let report = null, err = null
     await collectAnswers()
-    try { report = await runSync(store, env, log) } catch (e) { err = e.message }
+    try { report = await runSync(store, loadConfig(), log) } catch (e) { err = e.message }
     const st = store.read()
     const text = messageFor(report || {}, err, st)
     if (text) await telegram(text)
@@ -206,14 +208,14 @@ if (cmd === 'pair') {
     linkedWorkouts: Object.keys(st.mapping || {}).length, openQuestions: Object.keys(st.pending || {}).length, lastReport: st.lastReport || null,
   }, null, 2))
 } else if (cmd === 'run') {
-  const every = Math.max(5, Number(env.SYNC_INTERVAL_MINUTES) || 30) * 60000
-  log(`hevy2opengym: syncing every ${every / 60000} min, openGym at ${env.OPENGYM_URL}`)
+  const every = () => Math.max(5, Number(env.SYNC_INTERVAL_MINUTES) || 30) * 60000
+  log(`hevy2opengym: syncing every ${every() / 60000} min, openGym at ${env.OPENGYM_URL}`)
   fs.rmSync(lockFile, { force: true })            // a fresh container holds no lock
   let timer
   const tick = async () => {
     if (!store.read().token) log('not paired yet: docker exec hevy2opengym node src/main.mjs pair CODE')
     else await syncOnce()
-    timer = setTimeout(tick, every)
+    timer = setTimeout(tick, every())
   }
   // Telegram taps between syncs: picked up every 20 s, and a sync runs right away to act on them.
   const poll = tgOn() ? setInterval(async () => {

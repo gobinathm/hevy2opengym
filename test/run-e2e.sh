@@ -49,7 +49,7 @@ rm -rf /tmp/h2odata && mkdir -p /tmp/h2odata
 echo "{\"token\":\"$TOKEN\"}" > /tmp/h2odata/state.json
 
 echo "== title dates"
-node --test test/title-date.test.mjs
+node --test test/title-date.test.mjs test/config.test.mjs
 
 echo "== two-way test"
 HEVY_API_URL=http://localhost:4999 node test/two-way.test.mjs
