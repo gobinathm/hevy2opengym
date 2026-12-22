@@ -2,6 +2,8 @@
 
 Two-way sync between **Hevy** and **openGym**. Log a workout in either app and it shows up in the other. It runs on its own: once at start, then every 30 minutes. Hevy's changes come into openGym automatically; **nothing is written to Hevy until you say yes**, on Telegram with a button or on the command line.
 
+**[See the demo](https://gobinathm.github.io/hevy2opengym/)**: the optional web site, on made-up data.
+
 Unofficial: not made by or affiliated with Hevy or openGym. Hevy's API needs Hevy Pro.
 
 ## What syncs
@@ -63,9 +65,10 @@ A workout logged in openGym reaches Hevy. Anything that copies Hevy workouts onw
 | `src/sync.mjs` | Both directions, questions before Hevy writes, exercise mapping, set-by-set routines, dated routines |
 | `compose.example.yml` | Example service next to openGym's API |
 | `.github/workflows/image.yml` | Tests on every push and pull request; publishes the image from `main` and `v*` tags |
+| `scripts/export-demo.mjs`, `scripts/demo.js` | Saves the demo site as static files; CI publishes them to GitHub Pages on every push to `main` |
 | `test/run-e2e.sh` | Runs the whole end-to-end test locally or in CI |
 | `test/mock-hevy.mjs`, `test/two-way.test.mjs` | Fake Hevy API and the end-to-end test |
-| `test/web.test.mjs`, `test/config.test.mjs` | The web site against the same servers, and settings precedence |
+| `test/web.test.mjs`, `test/config.test.mjs`, `test/pages.test.mjs` | The web site against the same servers, settings precedence, and the static demo |
 
 ## Setup
 

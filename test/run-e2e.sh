@@ -57,5 +57,8 @@ HEVY_API_URL=http://localhost:4999 node test/two-way.test.mjs
 echo "== web site"
 E2E_PW="$PW" HEVY_API_URL=http://localhost:4999 node test/web.test.mjs
 
+echo "== static demo export"
+node --test test/pages.test.mjs
+
 echo "== read-only check against the mock"
 HEVY_API_URL=http://localhost:4999 HEVY_API_KEY=test-key DATA_DIR="$WORK/checkdata" node src/main.mjs check

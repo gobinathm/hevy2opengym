@@ -1,6 +1,6 @@
 # Test, then publish ghcr.io/<owner>/hevy2opengym.
 #   pull request       → tests only
-#   push to main       → tests, then :latest, :og-<openGym tag>, :sha-<short>
+#   push to main       → tests, then :latest, :og-<openGym tag>, :sha-<short>, and the demo on GitHub Pages
 #   tag vX.Y.Z         → tests, then :X.Y.Z, :X.Y, :og-<openGym tag>
 #   Actions → Run      → same as main, optionally for another openGym tag
 # The openGym tag comes from `ARG OPENGYM_REF` in the Dockerfile unless the manual run names one.
@@ -50,6 +50,34 @@ jobs:
       - name: Server logs on failure
         if: failure()
         run: tail -n 100 "${{ runner.temp }}"/e2e/*.log || true
+      # The demo site as static files (uses dist/hevy-lib.mjs from the test above).
+      - name: Export the demo site
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        run: |
+          version=$(sed -n 's/^ARG TAILWIND_VERSION=//p' Dockerfile)
+          curl -sfL -o "$RUNNER_TEMP/tailwindcss" "https://github.com/tailwindlabs/tailwindcss/releases/download/$version/tailwindcss-linux-x64"
+          chmod +x "$RUNNER_TEMP/tailwindcss"
+          "$RUNNER_TEMP/tailwindcss" -i src/web/site.css -o dist/site.css --minify
+          node scripts/export-demo.mjs "$RUNNER_TEMP/pages" "/${{ github.event.repository.name }}/"
+          test -s "$RUNNER_TEMP/pages/site.css"
+      - uses: actions/upload-pages-artifact@v3
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        with:
+          path: ${{ runner.temp }}/pages
+
+  pages:
+    needs: test
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - id: deploy
+        uses: actions/deploy-pages@v4
 
   publish:
     needs: test
