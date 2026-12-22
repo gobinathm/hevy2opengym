@@ -328,6 +328,33 @@ r = await runAsk('15e. a real edit of the ladder in openGym')
 assert.ok(pend()['ur:hr-D'], 'a real openGym edit is still asked about')
 answer('ur:hr-D', 'k'); r = await runAsk('15f. keep in openGym only')
 
+// 15g. Hevy turns a ladder into plain sets (and drops the weights of another). openGym's server puts
+// back a pyramid field a write leaves out, so the sync has to clear it: otherwise the old ladder
+// returns and looks like an openGym edit.
+{
+  const bench = sets => ({ title: 'Bench Press (Barbell)', rest_seconds: 90, notes: '', exercise_template_id: '79D0BB3A', superset_id: null, sets })
+  const set = (weight_kg, reps) => ({ type: 'normal', weight_kg, reps })
+  await hv({ addRoutine: { id: 'hr-F', title: 'Ladder to flat', exercises: [bench([set(40, 10), set(45, 10), set(45, 10)])] } })
+  await hv({ addRoutine: { id: 'hr-G', title: 'Ladder loses weights', exercises: [bench([set(40, 12), set(45, 10), set(45, 8)])] } })
+  r = await runAsk('15g. two ladders')
+  assert.deepEqual((await ogRoutine('hr-F')).ex[0].pyramidWeight, [40, 45, 45])
+  await ogEdit(S => { const ro = S.routines.find(q => q.hevyId === 'hr-F'); ro.ex[0].pyramidRest = [60, 60, 90]; ro._ts = Date.now() })
+  await hv({ editRoutine: 'hr-F', set: { exercises: [bench([set(45, 10), set(45, 10), set(45, 10)])] } })
+  await hv({ editRoutine: 'hr-G', set: { exercises: [bench([set(null, 12), set(null, 10), set(null, 8)])] } })
+  const n = (await hevyWrites()).length
+  r = await runAsk('15h. Hevy made one flat and dropped the weights of the other')
+  let q = (await ogRoutine('hr-F')).ex[0]
+  assert.deepEqual([q.sets, q.reps, q.weight], [3, 10, 45])
+  assert.ok(!q.pyramid?.length && !q.pyramidWeight?.length && !q.pyramidRest?.length, 'the old ladder is gone in openGym')
+  q = (await ogRoutine('hr-G')).ex[0]
+  assert.deepEqual(q.pyramid, [12, 10, 8])
+  assert.ok(!q.pyramidWeight?.length, 'the old weights are gone in openGym')
+  r = await runAsk('15i. quiet')
+  assert.ok(!pend()['ur:hr-F'] && !pend()['ur:hr-G'], "Hevy's own change is not asked about as an openGym edit")
+  assert.equal(r.changed, false)
+  assert.equal((await hevyWrites()).length, n, 'nothing written to Hevy')
+}
+
 // 16. Upgrading a version-1 state: links start fresh (no questions, nothing sent), and an untouched
 // old flattened import is replaced by Hevy's set-by-set version.
 {

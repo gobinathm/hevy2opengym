@@ -409,16 +409,23 @@ function parseRoutines(hevyRoutines, templates, opts) {
   }
   return { plain, rich }
 }
+// openGym's server puts back a pyramid field that a write leaves out (it takes the writer for an app
+// that doesn't know the field), so "no ladder" has to be written as an empty list. Only where the
+// routine had one; the exercises are paired by the server, so every entry says it.
+const LADDER = ['pyramid', 'pyramidWeight', 'pyramidRest']
 // A Hevy update replaces what Hevy owns and keeps openGym's own settings per exercise.
 function keepExtras(newEx, oldEx) {
+  const had = LADDER.filter(k => oldEx.some(o => k in o))
+  const noLadder = e => ({ ...Object.fromEntries(had.filter(k => k !== 'pyramidRest' || !e.pyramid).map(k => [k, []])), ...e })
   const used = new Set()
   return newEx.map(e => {
     const i = oldEx.findIndex((o, j) => !used.has(j) && o.id === e.id)
-    if (i < 0) return e
+    const flat = noLadder(e)
+    if (i < 0) return flat
     used.add(i)
     const extras = Object.fromEntries(Object.entries(oldEx[i]).filter(([k]) => !OWNED_R.includes(k)
       && !(k === 'warmupSets' && 'warmupSets' in e) && !(k === 'pyramidRest' && !e.pyramid) && !(k === 'repsMin' && e.pyramid)))
-    return { ...extras, ...e }
+    return { ...extras, ...flat }
   })
 }
 
